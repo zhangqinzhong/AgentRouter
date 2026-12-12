@@ -148,3 +148,15 @@ local Claude stores carries two request ids), the Codex session-cache and
 legacy-bucket fixes (#1175, #1130; they repair code paths AgentRouter does not
 have), the OMP transcript prefilter, Cloudflare account backends, T3 Code
 quotas, Windows and macOS app fixes.
+
+Refreshed from upstream v1.5.44 (2026-12-12): Antigravity Gemini 4 and Gemini
+3.6–3.8 Flash serving-arm variants (`-control`, `-tiered`) and the `minimal`
+effort level at the published rates, with unknown suffixes left unpriced and
+`gpt-oss-120b-free` kept free (`d4373890`, #1236); MiniMax-M4 and
+MiniMax-M3.1-Flash rates (`4a7f4a91`, #1237). Not included from
+v1.5.35–v1.5.44: the Antigravity quota rewrite onto `agy usage --json` (it
+replaces AgentRouter's newer remote/local quota merge, and `agy` reaches the
+network only through the user's shell proxy wrapper), recorded-token
+Antigravity billing, pi routed-backend pricing, Ollama/MLX collectors, the
+forced-refresh TTL change (AgentRouter has no forced refresh caller), cloud,
+dashboard and platform app changes.
