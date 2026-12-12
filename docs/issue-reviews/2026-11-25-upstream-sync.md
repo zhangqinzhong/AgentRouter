@@ -63,3 +63,21 @@ before installing.
 - CCR and CliRelay: no releases since the previous review.
 - The memory runtime is not connected to the Claude desktop Code tab, at the
   user's request.
+
+## 2026-12-12 follow-up (1.14.0-rc.4)
+
+- TokenTracker v1.5.35–v1.5.44: Antigravity serving-arm and `minimal` variants,
+  free `gpt-oss-120b` (#1236) and MiniMax M4 / M3.1 Flash rates (#1237) are
+  integrated. LiteLLM exact rates for provider-qualified ids stay ahead of the
+  new Flash guard and contained curated keys. The quota rewrite onto
+  `agy usage --json` is not ported: it would replace the remote/local family
+  merge, and `agy` only reaches the network through a shell proxy wrapper.
+  Recorded-token Antigravity billing, Ollama/MLX collectors and pi routed
+  pricing are not taken.
+- ai-memory v3.7.4 (`6f5757ca`): migrations V116–V118. A copy of the live V115
+  store migrated with `quick_check` ok. Runtime refresh now also recognizes
+  `$HOME`-relative and JSON-escaped hook paths, which ai-memory 3.5+ writes.
+- CCR: no changes since v3.1.6. CliRelay v0.7.0: server features only; its
+  Codex refresh-token rotation handling is noted for a later review.
+- The local memory runtime is turned off on this machine and its client
+  integrations removed, at the user's request; the code path is unchanged.

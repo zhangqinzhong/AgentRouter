@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## 1.14.0-rc.4 - 2026-12-12
+
+### Features
+- Read Antigravity sessions from every app data directory (desktop, IDE and CLI) and merge them into one list.
+
+### Fixes
+- Complete Antigravity quotas when the remote summary omits the Gemini buckets, merging each model family from a single source.
+- Re-point ai-memory hooks written with `$HOME`-relative or JSON-escaped runtime paths after a runtime upgrade.
+- Show the Pi logo for Pi rows routed through other providers, and a plain badge for Prime Agent rows.
+- Keep a provider's published LiteLLM rate for its exact model id ahead of Gemini Flash guards and contained curated keys.
+
+### Maintenance
+- Price Antigravity Gemini serving-arm variants, `gpt-oss-120b` free and MiniMax M4 / M3.1 Flash.
+- Upgrade the bundled ai-memory to 3.7.4.
+
 ## 1.14.0-rc.3 - 2026-11-27
 
 ### Maintenance
