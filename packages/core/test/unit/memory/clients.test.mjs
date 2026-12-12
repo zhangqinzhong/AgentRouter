@@ -250,3 +250,24 @@ test("runtime refresh re-applies owned hook integrations and leaves user-changed
     assert.match(readFileSync(hooks, "utf8"), /--user-flag/);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test("runtime refresh recognizes home-relative hook commands written by ai-memory 3.5+", { skip: process.platform === "win32" }, async () => {
+  const home = mkdtempSync(path.join(os.tmpdir(), "ar-memory-refresh-home-"));
+  const data = path.join(home, ".agentrouter", "ai-memory");
+  const hooks = path.join(home, ".codex", "hooks.json");
+  let runtime = path.join(data, "runtime", "3.5.0-aaaaaaaaaaaa", "ai-memory");
+  const portable = (file) => `"$HOME/${path.relative(home, file).split(path.sep).join("/")}"`;
+  const clients = new MemoryClients(home, data, "http://127.0.0.1:49374", async (args) => {
+    if (args.includes("--apply")) { mkdirSync(path.dirname(hooks), { recursive: true }); writeFileSync(hooks, JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: "command", command: `${portable(runtime)} --data-dir "$HOME/.agentrouter/ai-memory" hook --event session-start` }] }] } })); }
+    return "ok";
+  }, process.env, () => "", () => runtime);
+  try {
+    await clients.change("codex", "global", "hooks", "install");
+    assert.match(readFileSync(hooks, "utf8"), /\$HOME\/\.agentrouter\/ai-memory\/runtime\/3\.5\.0/);
+    assert.deepEqual(await clients.refreshRuntime(), [], "current runtime needs no refresh");
+    runtime = path.join(data, "runtime", "3.7.4-bbbbbbbbbbbb", "ai-memory");
+    assert.deepEqual(await clients.refreshRuntime(), ["codex"]);
+    assert.match(readFileSync(hooks, "utf8"), /runtime\/3\.7\.4-bbbbbbbbbbbb/);
+    assert.doesNotMatch(readFileSync(hooks, "utf8"), /3\.5\.0/);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});

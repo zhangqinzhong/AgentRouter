@@ -112,8 +112,10 @@ export class MemoryClients {
    * user changed since installation are left alone.
    */
   async refreshRuntime(profiles: ProfileConfig[] = []): Promise<string[]> {
-    const runtimeRoot = path.join(this.dataDir, "runtime") + path.sep;
-    const current = path.dirname(this.runtimeExecutable()) + path.sep;
+    // ai-memory 3.5+ writes POSIX hook commands under the home directory as
+    // "$HOME/<rest>", so match both that portable form and the absolute path.
+    const runtimeRoots = this.hookPathForms(path.join(this.dataDir, "runtime") + path.sep);
+    const currentForms = this.hookPathForms(path.dirname(this.runtimeExecutable()) + path.sep);
     const refreshed: string[] = [];
     for (const entry of definitions) {
       if (!entry.hooks) continue;
@@ -126,12 +128,21 @@ export class MemoryClients {
         const bytes = regularRead(receipt.path);
         if (!bytes || digest(bytes) !== receipt.afterSha256) continue;
         const text = bytes.toString("utf8");
-        if (!text.includes(runtimeRoot) || text.includes(current)) continue;
+        if (!runtimeRoots.some((form) => text.includes(form)) || currentForms.some((form) => text.includes(form))) continue;
         await this.change(entry.id, target.id, "hooks", "install", profiles);
         refreshed.push(target.id === "global" ? entry.id : `${entry.id}:${target.id}`);
       }
     }
     return refreshed;
+  }
+
+  private hookPathForms(absolute: string): string[] {
+    const forms = [absolute];
+    const rest = path.relative(this.home, absolute);
+    if (process.platform !== "win32" && rest && !rest.startsWith("..") && !path.isAbsolute(rest)) {
+      forms.push(`$HOME/${rest.split(path.sep).join("/")}${absolute.endsWith(path.sep) ? "/" : ""}`);
+    }
+    return forms;
   }
 
   list(profiles: ProfileConfig[] = []): MemoryClient[] {
