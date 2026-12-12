@@ -57,7 +57,11 @@ type BreakdownBrandIcon = {
 
 // Model/brand/client detection by name fragment, covering gateway presets and
 // local usage collectors. Specific client names come before broader model families.
+// Pi comes first: its sources carry the routed provider (pi-github-copilot,
+// pi-openai-codex) and must not take that provider's brand.
 const breakdownBrandIcons: BreakdownBrandIcon[] = [
+  { icon: ompIconUrl, match: /oh[- ]?my[- ]?pi|\bomp\b/i },
+  { icon: piIconUrl, match: /^pi(?:[\s·_-]|$)|\bpi\b/i },
   { icon: localAccountIcons.antigravity.url, match: /antigravity/i },
   { icon: codexIconUrl, match: /codex|every[- ]?code/i },
   { icon: claudeCodeIconUrl, match: /claude[- ]?code/i },
@@ -73,8 +77,6 @@ const breakdownBrandIcons: BreakdownBrandIcon[] = [
   { className: "dark:invert", icon: hermesIconUrl, match: /hermes/i },
   { icon: workbuddyIconUrl, match: /work[- ]?buddy/i },
   { icon: codebuddyIconUrl, match: /code[- ]?buddy/i },
-  { icon: ompIconUrl, match: /oh[- ]?my[- ]?pi|\bomp\b/i },
-  { icon: piIconUrl, match: /^pi(?:[\s·_-]|$)|\bpi\b/i },
   { icon: kiloIconUrl, match: /kilo[- ]?code|kilo[- ]?cli|\bkilo\b/i },
   { icon: lmstudioIconUrl, match: /lm[- ]?studio/i },
   { icon: acodeIconUrl, match: /astudio|\bacode\b/i },
@@ -109,7 +111,12 @@ const breakdownInlineProviderIcons: Array<{ match: RegExp; provider: string }> =
   { match: /\btrae\b/i, provider: "TRAE-CN" },
 ];
 
+// Prime Agent sources also carry the routed provider; without a Prime Agent
+// logo they keep the letter badge instead of borrowing that provider's brand.
+const routedClientPrefix = /^prime[- _]?agent(?:[\s·_-]|$)/i;
+
 function breakdownBrandIcon(label: string): BreakdownBrandIcon | undefined {
+  if (routedClientPrefix.test(label)) return undefined;
   return breakdownBrandIcons.find((entry) => entry.match.test(label));
 }
 

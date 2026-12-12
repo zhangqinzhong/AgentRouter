@@ -142,7 +142,11 @@ export class MemoryClients {
     if (process.platform !== "win32" && rest && !rest.startsWith("..") && !path.isAbsolute(rest)) {
       forms.push(`$HOME/${rest.split(path.sep).join("/")}${absolute.endsWith(path.sep) ? "/" : ""}`);
     }
-    return forms;
+    // Hook files store the command inside JSON or TOML strings: some writers
+    // escape "/" as "\/" (Cursor's hooks.json), and Windows backslashes are
+    // always doubled.
+    const escaped = forms.flatMap((form) => [form.replaceAll("/", "\\/"), form.replaceAll("\\", "\\\\")]);
+    return [...new Set([...forms, ...escaped])];
   }
 
   list(profiles: ProfileConfig[] = []): MemoryClient[] {

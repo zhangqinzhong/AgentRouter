@@ -3072,9 +3072,15 @@ function normalizeAntigravityResponse(body, { fallbackToConfigs = false } = {}) 
       || userStatus?.planStatus?.planInfo?.planName
       || userStatus?.planStatus?.planInfo?.planShortName
       || null,
-    primary_window: makeWindow(claudeModels.length ? pickMin(claudeModels) : pickMin(models)),
+    // AgentRouter labels primary/secondary as Claude and tertiary/quaternary
+    // as Gemini, so a family without models stays empty instead of borrowing
+    // the other family's data. Only an account with neither family falls
+    // back to its most-used model.
+    primary_window: makeWindow(
+      claudeModels.length ? pickMin(claudeModels) : geminiModels.length ? null : pickMin(models),
+    ),
     secondary_window: makeWindow(claudeModels.length ? pickMax(claudeModels) : null),
-    tertiary_window: makeWindow(geminiModels.length ? pickMin(geminiModels) : pickMin(models)),
+    tertiary_window: makeWindow(geminiModels.length ? pickMin(geminiModels) : null),
     quaternary_window: makeWindow(geminiModels.length ? pickMax(geminiModels) : null),
   };
 }
@@ -3707,16 +3713,25 @@ async function fetchAntigravityLimits({
     (result?.primary_window || result?.secondary_window)
     && (result?.tertiary_window || result?.quaternary_window),
   );
-  const mergeWithPartialRemote = (localResult) => {
+  // Merge one model family (Claude: primary/secondary, Gemini:
+  // tertiary/quaternary) at a time so a card never mixes sources. Local quota
+  // buckets are as exact as the remote ones and newer; the GetUserStatus and
+  // model-config fallbacks are per-model estimates, so a family the remote
+  // summary does report keeps the remote buckets.
+  const mergeWithPartialRemote = (localResult, { localBuckets }) => {
     if (!partialRemote) return localResult;
+    const pick = (keys) => {
+      const localHas = keys.some((key) => localResult[key]);
+      const remoteHas = keys.some((key) => partialRemote[key]);
+      const from = localHas && (localBuckets || !remoteHas) ? localResult : partialRemote;
+      return Object.fromEntries(keys.map((key) => [key, from[key] ?? null]));
+    };
     return {
       ...localResult,
       account_email: localResult.account_email || partialRemote.account_email || null,
       account_plan: localResult.account_plan || partialRemote.account_plan || null,
-      primary_window: localResult.primary_window ?? partialRemote.primary_window ?? null,
-      secondary_window: localResult.secondary_window ?? partialRemote.secondary_window ?? null,
-      tertiary_window: localResult.tertiary_window ?? partialRemote.tertiary_window ?? null,
-      quaternary_window: localResult.quaternary_window ?? partialRemote.quaternary_window ?? null,
+      ...pick(["primary_window", "secondary_window"]),
+      ...pick(["tertiary_window", "quaternary_window"]),
     };
   };
 
@@ -3725,7 +3740,7 @@ async function fetchAntigravityLimits({
       configured: true,
       error: null,
       ...normalizeAntigravityResponse(payload, normalizeOptions),
-    });
+    }, { localBuckets: false });
     writeAntigravityLimitsCache(result, { home, nowMs });
     return result;
   };
@@ -3735,7 +3750,7 @@ async function fetchAntigravityLimits({
       configured: true,
       error: null,
       ...normalizeAntigravityQuotaSummary(payload),
-    });
+    }, { localBuckets: true });
     writeAntigravityLimitsCache(result, { home, nowMs });
     return result;
   };

@@ -152,3 +152,28 @@ test("OMP accepts a complete final record without LF consistently with the sessi
   await roll.parseOmpIncremental(options);
   assert.equal(queueTotal(options.queuePath),230);
 }));
+
+test("a LiteLLM rate published for the full id outranks Flash guards and contained curated keys", () => {
+  const { lookupPricing } = require("../../packages/core/src/vendor/tokentracker/lib/pricing/matcher");
+  const curated = require("../../packages/core/src/vendor/tokentracker/lib/pricing/curated-overrides.json");
+  const rate = (input, output) => ({ input, output, cache_read: 0, cache_write: 0 });
+  const litellm = {
+    "empiriolabs/minimax-m3-1-flash": rate(0.1125, 0.45),
+    "vertex_ai/gemini-3.7-flash": rate(0.6, 3),
+    "gemini/gemini-3.8-flash-preview-09-2026": rate(0.5, 2.5),
+  };
+  for (const [id, expected] of [
+    ["empiriolabs/minimax-m3-1-flash", litellm["empiriolabs/minimax-m3-1-flash"]],
+    ["vertex_ai/gemini-3.7-flash", litellm["vertex_ai/gemini-3.7-flash"]],
+    ["gemini/gemini-3.8-flash-preview-09-2026", litellm["gemini/gemini-3.8-flash-preview-09-2026"]],
+  ]) {
+    const hit = lookupPricing(id, { curated, litellm, source: "opencode" });
+    assert.equal(hit.hit, true, id);
+    assert.match(hit.source, /^litellm:exact/, id);
+    assert.deepEqual(hit.value, expected, id);
+  }
+  // Without a published exact rate the curated rules still apply.
+  assert.equal(lookupPricing("MiniMax-M3.1-Flash", { curated, litellm: {}, source: "opencode" }).source, "curated:exact");
+  assert.equal(lookupPricing("gemini-3.8-flash-n", { curated, litellm: {}, source: "antigravity" }).hit, false);
+  assert.equal(lookupPricing("cline-free/gemini-3.8-flash", { curated, litellm: { "cline-free/gemini-3.8-flash": rate(1, 1) }, source: "cline" }).source, "curated:cline-gateway");
+});

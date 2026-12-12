@@ -824,7 +824,9 @@ test("raw trace replay rotates through a bounded number of bundles per pass", as
       return { accepted: false, degraded: false, reason: "record_pending" };
     },
     getConfig: createConfig,
-    replayIntervalMs: 50,
+    // The interval must comfortably exceed one pass plus the settle wait below,
+    // or a loaded CI runner can start the second pass before the assertion.
+    replayIntervalMs: 400,
     replayMaxBundlesPerPass: 2,
     replayTimeBudgetMs: 1_000,
     retryCooldownMs: 60_000,
@@ -835,7 +837,7 @@ test("raw trace replay rotates through a bounded number of bundles per pass", as
     await waitFor(() => attemptedBundleIds.length >= 2);
     await new Promise((resolve) => setTimeout(resolve, 20));
     assert.equal(attemptedBundleIds.length, 2);
-    await waitFor(() => attemptedBundleIds.length === 5);
+    await waitFor(() => attemptedBundleIds.length === 5, 10_000);
     assert.equal(new Set(attemptedBundleIds).size, 5);
   } finally {
     await synchronizer.stop();
@@ -913,7 +915,7 @@ test("raw trace replay isolates a failing bundle and continues with later bundle
   });
   try {
     await synchronizer.start();
-    await waitFor(() => goodApplied);
+    await waitFor(() => goodApplied, 10_000);
     assert.equal(goodApplied, true);
     assert.equal(readdirSync(path.join(spoolDirectory, ".ar-inbox")).length, 1);
   } finally {

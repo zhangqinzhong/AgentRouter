@@ -24,6 +24,9 @@ use std::sync::Arc;
 /// 转录读不出时卡片接得住);转录的标题、工作区与来自哪一端仍以索引为准。索引里记了父会话
 /// (`parent_conversation_id`)的是派生出来的子会话,经 `parent_links` 挂到父会话下;
 /// `nesting_depth` 大于 0 却没记父会话的挂不上,不列。
+/// 参与合并的各库快照(库不在为 None)与合并结果
+type MergedIndex = (Vec<Option<Arc<Index>>>, Arc<Index>);
+
 pub struct AntigravityAdapter {
     /// 各 app 数据目录的会话索引;选中的自定义 location 不含时为空
     dbs: Vec<PathBuf>,
@@ -31,6 +34,9 @@ pub struct AntigravityAdapter {
     brains: Vec<PathBuf>,
     /// 每个索引库各自按库戳缓存;读失败交回该库上一次读到的
     index_caches: Vec<MtimeCache<Arc<Index>>>,
+    /// 上一次合并的结果,连同参与合并的各库快照(按 Arc 身份比较):各库都没换新时直接复用,
+    /// 不必每次 parse / file_ref 都把全部行克隆合并一遍
+    merged_cache: std::sync::Mutex<Option<MergedIndex>>,
 }
 
 const DB_FILE: &str = "conversation_summaries.db";
@@ -147,6 +153,7 @@ impl AntigravityAdapter {
             dbs,
             brains,
             index_caches,
+            merged_cache: std::sync::Mutex::new(None),
         }
     }
 
@@ -196,27 +203,48 @@ impl AntigravityAdapter {
     }
 
     /// 合并所有现存索引库。返回 `(合并后的索引, 是否有现存库从未读成功过, 是否有任一库存在)`。
-    fn merged_index(&self) -> (Index, bool, bool) {
-        let mut merged = Index::new();
+    fn merged_index(&self) -> (Arc<Index>, bool, bool) {
         let mut any_unreadable = false;
         let mut any_present = false;
-        for (db, cache) in self.dbs.iter().zip(&self.index_caches) {
-            if !db.is_file() {
-                continue;
-            }
-            any_present = true;
-            match Self::read_db(db, cache) {
-                Some(part) => {
-                    for (id, row) in part.iter() {
-                        merged
-                            .entry(id.clone())
-                            .and_modify(|existing| existing.merge_with(row.clone()))
-                            .or_insert_with(|| row.clone());
-                    }
+        let parts: Vec<Option<Arc<Index>>> = self
+            .dbs
+            .iter()
+            .zip(&self.index_caches)
+            .map(|(db, cache)| {
+                if !db.is_file() {
+                    return None;
                 }
-                None => any_unreadable = true,
+                any_present = true;
+                let part = Self::read_db(db, cache);
+                any_unreadable |= part.is_none();
+                part
+            })
+            .collect();
+        let same_parts = |cached: &[Option<Arc<Index>>]| {
+            cached.len() == parts.len()
+                && cached.iter().zip(&parts).all(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                })
+        };
+        let mut cache = self.merged_cache.lock().unwrap();
+        if let Some((cached_parts, merged)) = cache.as_ref() {
+            if same_parts(cached_parts) {
+                return (merged.clone(), any_unreadable, any_present);
             }
         }
+        let mut merged = Index::new();
+        for part in parts.iter().flatten() {
+            for (id, row) in part.iter() {
+                merged
+                    .entry(id.clone())
+                    .and_modify(|existing| existing.merge_with(row.clone()))
+                    .or_insert_with(|| row.clone());
+            }
+        }
+        let merged = Arc::new(merged);
+        *cache = Some((parts, merged.clone()));
         (merged, any_unreadable, any_present)
     }
 
@@ -226,7 +254,7 @@ impl AntigravityAdapter {
         if !any_present || (merged.is_empty() && any_unreadable) {
             return None;
         }
-        Some(Arc::new(merged))
+        Some(merged)
     }
 
     /// 索引的三态,列表与 parent_links 共用:库不在是空索引;任一现存库从没读成功过 = 不知道
@@ -237,7 +265,7 @@ impl AntigravityAdapter {
         if any_unreadable {
             return None;
         }
-        Some(Arc::new(merged))
+        Some(merged)
     }
 
     fn parse(

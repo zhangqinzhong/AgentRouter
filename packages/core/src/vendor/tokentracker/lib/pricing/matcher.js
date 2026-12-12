@@ -265,6 +265,17 @@ function lookupExactCaseInsensitive(table, model) {
   return null;
 }
 
+// LiteLLM rate published for this exact id (raw, normalized or dot-restored).
+// A fully qualified exact id is more specific than a curated family guard or
+// a curated key merely contained in it (a reseller's own rate for its SKU).
+function lookupLitellmExact(litellm, model, lookupModel, dotForm) {
+  if (!litellm) return null;
+  if (litellm[model]) return { hit: true, source: "litellm:exact", value: litellm[model] };
+  if (litellm[lookupModel]) return { hit: true, source: "litellm:exact", value: litellm[lookupModel] };
+  const dotExact = lookupExactCaseInsensitive(litellm, dotForm);
+  return dotExact ? { hit: true, source: "litellm:exact-dot", value: dotExact } : null;
+}
+
 function lookupContainedExactCaseInsensitive(table, model) {
   if (!table || !model) return null;
   const lower = model.toLowerCase();
@@ -412,6 +423,8 @@ function lookupPricing(model, { curated, litellm, source } = {}) {
         value: curated.exact?.["cline-gateway-models"] || { input: 0, output: 0, cache_read: 0, cache_write: 0 },
       };
     }
+    const publishedExact = lookupLitellmExact(litellm, model, lookupModel, dotForm);
+    if (publishedExact) return publishedExact;
     if (!/^(?:-(?:control|tiered)(?:-(?:thinking|minimal|low|medium|high|xhigh|fast))*|(?:-(?:thinking|minimal|low|medium|high|xhigh|fast))+(?:-(?:control|tiered))?)?$/.test(gemini3Flash[2])) {
       return { hit: false, source: "miss", value: null };
     }
@@ -482,6 +495,8 @@ function lookupPricing(model, { curated, litellm, source } = {}) {
   }
   const curatedDotContainedExact = lookupContainedExactCaseInsensitive(curated.exact, dotForm);
   if (curatedDotContainedExact) {
+    const publishedExact = lookupLitellmExact(litellm, model, lookupModel, dotForm);
+    if (publishedExact) return publishedExact;
     return { hit: true, source: "curated:exact-dot", value: curatedDotContainedExact };
   }
 

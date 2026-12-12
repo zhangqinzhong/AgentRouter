@@ -160,3 +160,11 @@ network only through the user's shell proxy wrapper), recorded-token
 Antigravity billing, pi routed-backend pricing, Ollama/MLX collectors, the
 forced-refresh TTL change (AgentRouter has no forced refresh caller), cloud,
 dashboard and platform app changes.
+
+AgentRouter differences in that refresh: a LiteLLM rate published for the
+exact (provider-qualified) id wins over the Gemini 3.6–3.8 Flash guard and over
+curated keys only contained in the id, so reseller rates such as
+`empiriolabs/minimax-m3-1-flash` keep their own price. Antigravity
+GetUserStatus estimates no longer fill the other model family's windows, since
+AgentRouter labels primary/secondary as Claude and tertiary/quaternary as
+Gemini.

@@ -687,6 +687,17 @@ test("OverviewBreakdowns shows empty state for zero-only model usage", () => {
   assert.doesNotMatch(html, /unknown/);
 });
 
+test("routed Pi and Prime Agent sources never take the routed provider's brand", () => {
+  const pi = breakdownBrandIconUrl("pi");
+  for (const source of ["pi-github-copilot", "pi-openai-codex", "pi-google-antigravity", "pi-opencode-go", "pi-anthropic"]) {
+    assert.equal(breakdownBrandIconUrl(source), pi, source);
+  }
+  for (const source of ["prime-agent-github-copilot", "prime-agent-openai-codex", "Prime Agent"]) {
+    assert.equal(breakdownBrandIconUrl(source), "", source);
+  }
+  assert.match(breakdownBrandIconUrl("GitHub Copilot"), /copilot/i);
+});
+
 test("OverviewBreakdowns renders brand icons for Antigravity and all bundled local clients", () => {
   const imageBackedClients = [
     "Antigravity", "Codex", "Claude Code", "Claude Official", "Claude Science",

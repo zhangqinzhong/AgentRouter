@@ -434,6 +434,41 @@ describe("Antigravity 2.34 limits", () => {
       assert.equal(merged.tertiary_window.used_percent, 60);
       assert.equal(merged.quaternary_window.used_percent, 10);
 
+      // AgentRouter: the GetUserStatus fallback gives per-model estimates. A
+      // family the remote summary reports keeps its remote buckets, and the
+      // estimates only fill the family the remote summary omits.
+      const statusModel = (label, model, remainingFraction) => ({
+        label,
+        modelOrAlias: { model },
+        quotaInfo: { remainingFraction, resetTime: "2026-09-01T00:00:00.000Z" },
+      });
+      for (const [name, models] of [
+        ["gemini-only status", [statusModel("Gemini 3 Pro", "gemini-3-pro", 0.4), statusModel("Gemini 3 Flash", "gemini-3-flash", 0.9)]],
+        ["status with one Claude model", [statusModel("Claude Sonnet 4.6", "claude-sonnet-4-6", 0.5), statusModel("Gemini 3 Pro", "gemini-3-pro", 0.4), statusModel("Gemini 3 Flash", "gemini-3-flash", 0.9)]],
+      ]) {
+        const statusOnly = await fetchAntigravityLimits({
+          platform: "darwin",
+          home: tmp,
+          securityRunner,
+          fetchImpl,
+          commandRunner,
+          requestFn: async ({ path: requestPath, csrfToken }) => {
+            if (requestPath.includes("GetStatus") && csrfToken === "hub-token") return { ok: true };
+            if (requestPath.includes("RetrieveUserQuotaSummary")) throw new Error("HTTP 404: not found");
+            if (requestPath.includes("GetUserStatus")) {
+              return { userStatus: { cascadeModelConfigData: { clientModelConfigs: models } } };
+            }
+            throw new Error(`unexpected ${requestPath}`);
+          },
+          nowMs,
+        });
+        assert.equal(statusOnly.error, null, name);
+        assert.equal(statusOnly.primary_window.used_percent, 0, name);
+        assert.equal(statusOnly.secondary_window.used_percent, 0, name);
+        assert.equal(statusOnly.tertiary_window.used_percent, 60, name);
+        assert.equal(statusOnly.quaternary_window.used_percent, 10, name);
+      }
+
       // When the local daemon is not running, fall back to the partial remote windows.
       const remoteOnly = await fetchAntigravityLimits({
         platform: "darwin",
