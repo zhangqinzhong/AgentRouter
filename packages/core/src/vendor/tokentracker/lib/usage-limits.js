@@ -3702,22 +3702,40 @@ async function fetchAntigravityLimits({
     return Math.min(stepCeilingMs, guardedMs);
   };
 
+  let partialRemote = null;
+  const hasCompleteAntigravityFamilies = (result) => Boolean(
+    (result?.primary_window || result?.secondary_window)
+    && (result?.tertiary_window || result?.quaternary_window),
+  );
+  const mergeWithPartialRemote = (localResult) => {
+    if (!partialRemote) return localResult;
+    return {
+      ...localResult,
+      account_email: localResult.account_email || partialRemote.account_email || null,
+      account_plan: localResult.account_plan || partialRemote.account_plan || null,
+      primary_window: localResult.primary_window ?? partialRemote.primary_window ?? null,
+      secondary_window: localResult.secondary_window ?? partialRemote.secondary_window ?? null,
+      tertiary_window: localResult.tertiary_window ?? partialRemote.tertiary_window ?? null,
+      quaternary_window: localResult.quaternary_window ?? partialRemote.quaternary_window ?? null,
+    };
+  };
+
   const finalize = (payload, normalizeOptions) => {
-    const result = {
+    const result = mergeWithPartialRemote({
       configured: true,
       error: null,
       ...normalizeAntigravityResponse(payload, normalizeOptions),
-    };
+    });
     writeAntigravityLimitsCache(result, { home, nowMs });
     return result;
   };
 
   const finalizeQuotaSummary = (payload) => {
-    const result = {
+    const result = mergeWithPartialRemote({
       configured: true,
       error: null,
       ...normalizeAntigravityQuotaSummary(payload),
-    };
+    });
     writeAntigravityLimitsCache(result, { home, nowMs });
     return result;
   };
@@ -3740,8 +3758,14 @@ async function fetchAntigravityLimits({
         remoteTimeoutMs,
       );
       if (remote?.configured && !remote.error && hasAntigravityWindow(remote)) {
-        writeAntigravityLimitsCache(remote, { home, nowMs });
-        return remote;
+        if (hasCompleteAntigravityFamilies(remote)) {
+          writeAntigravityLimitsCache(remote, { home, nowMs });
+          return remote;
+        }
+        // The remote summary endpoint can omit Gemini buckets while returning
+        // 3p buckets. Keep it as a fallback + plan source and query the local
+        // daemon for the complete multi-group summary.
+        partialRemote = remote;
       }
     } catch (error) {
       remoteError = error;
@@ -3760,6 +3784,10 @@ async function fetchAntigravityLimits({
       signal,
     });
     if (!processInfo.configured) {
+      if (partialRemote) {
+        writeAntigravityLimitsCache(partialRemote, { home, nowMs });
+        return partialRemote;
+      }
       return antigravityUnavailableResult({
         home,
         nowMs,
@@ -3770,6 +3798,10 @@ async function fetchAntigravityLimits({
       });
     }
     if (processInfo.error) {
+      if (partialRemote) {
+        writeAntigravityLimitsCache(partialRemote, { home, nowMs });
+        return partialRemote;
+      }
       return { configured: true, error: processInfo.error };
     }
     const portScanTimeoutMs = budgetedTimeoutMs(ANTIGRAVITY_PROCESS_SCAN_TIMEOUT_MS);
@@ -3874,6 +3906,10 @@ async function fetchAntigravityLimits({
       return finalize(modelConfigs, { fallbackToConfigs: true });
     }
   } catch (error) {
+    if (partialRemote) {
+      writeAntigravityLimitsCache(partialRemote, { home, nowMs });
+      return partialRemote;
+    }
     return antigravityUnavailableResult({
       home,
       nowMs,

@@ -482,6 +482,7 @@ const PROVIDER_LOGO_CLASS_MAP = {
   QODER: "dark:invert",
   // The Devin nodes mark ships as a black currentColor trace — same
   // dark-mode inversion treatment as the Qoder mark.
+  DEVIN: "dark:invert",
   // The sail PNG is solid black on transparent — invert to white in dark
   // mode so it doesn't disappear against the dark dashboard background.
   DOTS: "dark:invert",
@@ -515,13 +516,50 @@ function PlaceholderIcon({ size = 16, className = "" }) {
   );
 }
 
+const PROVIDER_ALIASES = {
+  ASTUDIO: "ACODE",
+  "CLAUDE-CODE": "CLAUDE",
+  "CLAUDE CODE": "CLAUDE",
+  "CLAUDE-OFFICIAL": "CLAUDE",
+  "CLAUDE OFFICIAL": "CLAUDE",
+  "CLAUDE SCIENCE": "CLAUDE-SCIENCE",
+  "COMMAND CODE": "COMMAND-CODE",
+  COMMANDCODE: "COMMAND-CODE",
+  "COPILOT CLI": "COPILOT",
+  "CRAFT-AGENTS": "CRAFT",
+  "CRAFT AGENTS": "CRAFT",
+  "DEEPSEEK HARNESS": "DSH",
+  "EVERY CODE": "EVERY-CODE",
+  "GEMINI CLI": "GEMINI",
+  "GITHUB COPILOT": "COPILOT",
+  "GROK-BOT": "GROK BOT",
+  GROKBOT: "GROK BOT",
+  "GROK BUILD": "GROK",
+  "HERMES AGENT": "HERMES",
+  KILO: "KILOCODE",
+  "KILO CODE": "KILO-CODE",
+  "KIMI-CODE": "KIMI",
+  "KIMI CODE": "KIMI",
+  "KIRO-CLI": "KIRO",
+  "KIRO CLI": "KIRO",
+  "LM STUDIO": "LMSTUDIO",
+  "OH-MY-PI": "OMP",
+  "OH MY PI": "OMP",
+  "QODER CLI": "QODER",
+  "QODER CN": "QODER-CN",
+  "ROO CODE": "ROOCODE",
+  TRAE: "TRAE-CN",
+  "TRAE CN": "TRAE-CN",
+  "UNSLOTH STUDIO": "UNSLOTH",
+};
+
 /**
  * Renders a provider's brand icon. Prefers the original multi-color logo from
  * /brand-logos/ when available, otherwise falls back to a mono SVG (currentColor).
  */
 export function ProviderIcon({ provider, size = 16, color, className = "" }) {
-  const raw = provider?.toUpperCase?.() || "";
-  const normalized = ({"CLAUDE-CODE":"CLAUDE","CRAFT-AGENTS":"CRAFT","KILO":"KILOCODE","GROK-BOT":"GROK BOT"})[raw] || raw;
+  const raw = provider?.trim?.().toUpperCase?.() || "";
+  const normalized = PROVIDER_ALIASES[raw] || raw;
   const logoKey = piAwareLogoKey(normalized);
   const logoSrc = PROVIDER_LOGO_MAP[logoKey];
 

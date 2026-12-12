@@ -10,6 +10,8 @@ import {
 } from "../shared/index";
 import { useState } from "react";
 import { groupClassName, noticeClassName, SectionHeader } from "./page-primitives";
+import { localAccountIcons } from "../shared/local-account-icons";
+import { ProviderIcon } from "@/vendor/tokentracker/ui/dashboard/components/ProviderIcon";
 import { getModelColor } from "@/vendor/tokentracker/ui/dashboard/components/TrendMonitor";
 import openaiIconUrl from "@/assets/provider-icons/openai.png";
 import anthropicIconUrl from "@/assets/provider-icons/anthropic.png";
@@ -19,39 +21,104 @@ import geminiIconUrl from "@/assets/provider-icons/gemini.svg";
 import moonshotIconUrl from "@/assets/provider-icons/moonshot.ico";
 import bailianIconUrl from "@/assets/provider-icons/bailian.ico";
 import minimaxIconUrl from "@/assets/provider-icons/minimax.ico";
+import mistralIconUrl from "@/assets/provider-icons/mistral.webp";
+import nvidiaIconUrl from "@/assets/provider-icons/nvidia.svg";
 import openrouterIconUrl from "@/assets/provider-icons/openrouter.ico";
+import siliconflowIconUrl from "@/assets/provider-icons/siliconflow.png";
 import xiaomiMimoIconUrl from "@/assets/provider-icons/xiaomi-mimo.png";
 import grokIconUrl from "@/assets/agent-logos/grok.ico";
 import codexIconUrl from "@/assets/agent-logos/codex.png";
 import claudeCodeIconUrl from "@/assets/agent-logos/claude-code.png";
+import kiloIconUrl from "@/assets/agent-logos/kilo.svg";
+import openCodeIconUrl from "@/assets/agent-logos/opencode.ico";
+import piIconUrl from "@/assets/agent-logos/pi.svg";
+import workbuddyIconUrl from "@/assets/agent-logos/workbuddy.png";
 import zcodeIconUrl from "@/assets/agent-logos/zcode.png";
 import cursorIconUrl from "@/assets/agent-logos/cursor.svg";
+import acodeIconUrl from "@/vendor/tokentracker/assets/acode.png";
+import anythingllmIconUrl from "@/vendor/tokentracker/assets/anythingllm.svg";
+import devinIconUrl from "@/vendor/tokentracker/assets/devin.svg";
+import dotsIconUrl from "@/vendor/tokentracker/assets/dots.png";
+import lmstudioIconUrl from "@/vendor/tokentracker/assets/lmstudio.svg";
+import ompIconUrl from "@/vendor/tokentracker/assets/omp.svg";
+import openclawIconUrl from "@/vendor/tokentracker/assets/openclaw.svg";
+import reasonixIconUrl from "@/vendor/tokentracker/assets/reasonix.png";
+import unslothIconUrl from "@/vendor/tokentracker/assets/unsloth.svg";
+import codebuddyIconUrl from "../../../../../../native/AgentRouterTray/Sources/AgentRouterTray/Resources/brand-logos/codebuddy.svg";
+import hermesIconUrl from "../../../../../../native/AgentRouterTray/Sources/AgentRouterTray/Resources/brand-logos/hermes.svg";
 
 const breakdownOtherColor = "#8e8e93";
 
-// Model/brand detection by name fragment, mirroring the gateway provider presets.
-const breakdownBrandIcons: Array<{ icon: string; match: RegExp }> = [
-  { icon: codexIconUrl, match: /codex/i },
+type BreakdownBrandIcon = {
+  className?: string;
+  icon: string;
+  match: RegExp;
+};
+
+// Model/brand/client detection by name fragment, covering gateway presets and
+// local usage collectors. Specific client names come before broader model families.
+const breakdownBrandIcons: BreakdownBrandIcon[] = [
+  { icon: localAccountIcons.antigravity.url, match: /antigravity/i },
+  { icon: codexIconUrl, match: /codex|every[- ]?code/i },
   { icon: claudeCodeIconUrl, match: /claude[- ]?code/i },
   { icon: xiaomiMimoIconUrl, match: /mimo|xiaomi/i },
   { icon: zcodeIconUrl, match: /zcode/i },
-  { icon: cursorIconUrl, match: /cursor/i },
+  { className: "dark:invert", icon: cursorIconUrl, match: /cursor/i },
+  { className: "dark:invert", icon: localAccountIcons.copilot.url, match: /copilot/i },
+  { icon: openCodeIconUrl, match: /open[- ]?code/i },
+  { icon: openclawIconUrl, match: /open[- ]?claw/i },
+  { icon: localAccountIcons.qoderCn.url, match: /qoder[- ]?cn/i },
+  { className: "dark:invert", icon: localAccountIcons.qoder.url, match: /qoder/i },
+  { className: "dark:invert", icon: localAccountIcons.kiro.url, match: /kiro/i },
+  { className: "dark:invert", icon: hermesIconUrl, match: /hermes/i },
+  { icon: workbuddyIconUrl, match: /work[- ]?buddy/i },
+  { icon: codebuddyIconUrl, match: /code[- ]?buddy/i },
+  { icon: ompIconUrl, match: /oh[- ]?my[- ]?pi|\bomp\b/i },
+  { icon: piIconUrl, match: /^pi(?:[\s·_-]|$)|\bpi\b/i },
+  { icon: kiloIconUrl, match: /kilo[- ]?code|kilo[- ]?cli|\bkilo\b/i },
+  { icon: lmstudioIconUrl, match: /lm[- ]?studio/i },
+  { icon: acodeIconUrl, match: /astudio|\bacode\b/i },
+  { icon: localAccountIcons.commandCode.url, match: /command[- ]?code/i },
+  { className: "dark:invert", icon: devinIconUrl, match: /devin/i },
+  { icon: reasonixIconUrl, match: /reasonix/i },
+  { icon: unslothIconUrl, match: /unsloth/i },
+  { className: "brightness-0 dark:brightness-100", icon: anythingllmIconUrl, match: /anything[- ]?llm/i },
+  { className: "dark:invert", icon: dotsIconUrl, match: /\bdots\b/i },
+  { icon: localAccountIcons.codingPlan.url, match: /volcano[- ]?ark|doubao|ark[- ]?(coding|agent)[- ]?plan/i },
   { icon: anthropicIconUrl, match: /claude|anthropic/i },
   { icon: openaiIconUrl, match: /\bgpt\b|\bo[134]\b|openai|dall/i },
-  { icon: deepseekIconUrl, match: /deepseek/i },
+  { icon: deepseekIconUrl, match: /deepseek|\bdsh\b/i },
   { icon: zhipuIconUrl, match: /glm|zhipu|chatglm/i },
   { icon: geminiIconUrl, match: /gemini|\bgemini\b|google/i },
   { icon: grokIconUrl, match: /grok|xai/i },
   { icon: moonshotIconUrl, match: /kimi|moonshot/i },
   { icon: bailianIconUrl, match: /qwen|qwq|bailian|tongyi/i },
   { icon: minimaxIconUrl, match: /minimax|abab/i },
+  { icon: mistralIconUrl, match: /mistral|mixtral|codestral/i },
+  { icon: nvidiaIconUrl, match: /nvidia|nemotron/i },
+  { icon: siliconflowIconUrl, match: /siliconflow/i },
   { icon: openrouterIconUrl, match: /openrouter/i },
 ];
 
+const breakdownInlineProviderIcons: Array<{ match: RegExp; provider: string }> = [
+  { match: /roo[- ]?code|\broocode\b/i, provider: "ROOCODE" },
+  { match: /\bzed\b/i, provider: "ZED" },
+  { match: /\bgoose\b/i, provider: "GOOSE" },
+  { match: /\bdroid\b/i, provider: "DROID" },
+  { match: /\bcraft\b/i, provider: "CRAFT" },
+  { match: /\btrae\b/i, provider: "TRAE-CN" },
+];
+
+function breakdownBrandIcon(label: string): BreakdownBrandIcon | undefined {
+  return breakdownBrandIcons.find((entry) => entry.match.test(label));
+}
+
+function breakdownInlineProvider(label: string): string | undefined {
+  return breakdownInlineProviderIcons.find((entry) => entry.match.test(label))?.provider;
+}
+
 export function breakdownBrandIconUrl(label: string): string {
-  return (
-    breakdownBrandIcons.find((entry) => entry.match.test(label))?.icon ?? ""
-  );
+  return breakdownBrandIcon(label)?.icon ?? "";
 }
 
 function breakdownColor(
@@ -65,12 +132,16 @@ function breakdownColor(
 
 function BreakdownIconBadge({
   color,
+  iconClassName,
   iconUrl,
   label,
+  providerIcon,
 }: {
   color: string;
+  iconClassName?: string;
   iconUrl: string;
   label: string;
+  providerIcon?: string;
 }) {
   if (iconUrl) {
     return (
@@ -80,10 +151,20 @@ function BreakdownIconBadge({
       >
         <img
           alt=""
-          className="h-full w-full object-contain"
+          className={cn("h-full w-full object-contain", iconClassName)}
           draggable={false}
           src={iconUrl}
         />
+      </span>
+    );
+  }
+  if (providerIcon) {
+    return (
+      <span
+        aria-hidden="true"
+        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-border bg-background p-1 text-foreground transition-transform duration-150 group-hover:scale-105"
+      >
+        <ProviderIcon className="h-full w-full" provider={providerIcon} size={18} />
       </span>
     );
   }
@@ -193,14 +274,18 @@ export function OverviewBreakdowns({
                 </tr>
               </thead>
               <tbody>
-                {(expanded ? modelRows : modelRows.slice(0, 5)).map((row) => (
+                {(expanded ? modelRows : modelRows.slice(0, 5)).map((row) => {
+                  const brandIcon = breakdownBrandIcon(row.label);
+                  return (
                   <tr key={row.key} className="border-t border-border/50">
                     <td className="max-w-[220px] py-3 pl-4 pr-3">
                       <div className="flex items-center gap-2">
                         <BreakdownIconBadge
                           color={breakdownColor(row.label, t)}
-                          iconUrl={breakdownBrandIconUrl(row.label)}
+                          iconClassName={brandIcon?.className}
+                          iconUrl={brandIcon?.icon ?? ""}
                           label={row.label}
+                          providerIcon={brandIcon ? undefined : breakdownInlineProvider(row.label)}
                         />
                         <span className="truncate" title={row.label}>
                           {row.label}
@@ -221,7 +306,8 @@ export function OverviewBreakdowns({
                       %
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
             {modelRows.length > 5 ? (
@@ -243,13 +329,17 @@ export function OverviewBreakdowns({
       <section className="flex min-w-0 flex-col">
         <SectionHeader title={t("Client activity")} />
         <div className={cn(groupClassName, "flex-1 divide-y divide-border/50")}>
-          {clients.map((row) => (
+          {clients.map((row) => {
+            const brandIcon = breakdownBrandIcon(row.label);
+            return (
             <div className="px-4 py-3" key={row.key}>
               <div className="flex items-center gap-3">
                 <BreakdownIconBadge
                   color={breakdownColor(row.label, t)}
-                  iconUrl={breakdownBrandIconUrl(row.label)}
+                  iconClassName={brandIcon?.className}
+                  iconUrl={brandIcon?.icon ?? ""}
                   label={row.label}
+                  providerIcon={brandIcon ? undefined : breakdownInlineProvider(row.label)}
                 />
                 <span className="flex-1 text-sm font-medium">{row.label}</span>
                 <span
@@ -272,7 +362,8 @@ export function OverviewBreakdowns({
                 />
               </div>
             </div>
-          ))}
+            );
+          })}
           {!clients.length ? (
             <p className="px-4 py-3 text-body text-muted-foreground">
               {t("No client usage yet")}

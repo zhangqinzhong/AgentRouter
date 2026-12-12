@@ -6,8 +6,11 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import type { MemoryClient, MemoryClientTarget, MemoryPage, MemoryPageSummary, MemoryProject, MemoryRequest, MemoryScope, MemoryStatus, MemoryTool } from "@agentrouter/core/contracts/memory";
 import { localAccountIcons } from "../shared/local-account-icons";
+import { ProviderIcon } from "@/vendor/tokentracker/ui/dashboard/components/ProviderIcon";
 import piIcon from "@/assets/agent-logos/pi.svg";
 import mimoIcon from "@/assets/provider-icons/xiaomi-mimo.png";
+import ompIcon from "@/vendor/tokentracker/assets/omp.svg";
+import devinIcon from "@/vendor/tokentracker/assets/devin.svg";
 import { useAppText } from "../shared/i18n";
 import { documentPageClassName, PageHeader } from "./page-primitives";
 import { memoryPreviewLines } from "./memory-preview";
@@ -23,9 +26,21 @@ const memoryClientIconKeys: Record<string, string> = {
   "kiro-cli": "kiro", "kiro-cli-v3": "kiro"
 };
 function MemoryClientIcon({ id }: { id: string }) {
-  const icon = id === "xiaomi-mimo" ? { url: mimoIcon, monochrome: false } : id === "pi" || id === "omp" ? { url: piIcon, monochrome: true } : localAccountIcons[memoryClientIconKeys[id]];
-  return <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-border/60 bg-muted/30">
-    {icon ? <img src={icon.url} alt="" className={`h-6 w-6 object-contain${icon.monochrome ? " dark:invert" : ""}`} /> : <Terminal aria-hidden="true" className="h-5 w-5 text-muted-foreground" />}
+  const icon = id === "xiaomi-mimo"
+    ? { url: mimoIcon, monochrome: false }
+    : id === "pi"
+      ? { url: piIcon, monochrome: false }
+      : id === "omp"
+        ? { url: ompIcon, monochrome: false }
+        : id === "devin"
+          ? { url: devinIcon, monochrome: true }
+          : localAccountIcons[memoryClientIconKeys[id]];
+  return <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-border/60 bg-muted/30 text-foreground">
+    {icon
+      ? <img src={icon.url} alt="" className={`h-6 w-6 object-contain${icon.monochrome ? " dark:invert" : ""}`} />
+      : id === "zed"
+        ? <ProviderIcon provider="ZED" size={22} />
+        : <Terminal aria-hidden="true" className="h-5 w-5 text-muted-foreground" />}
   </span>;
 }
 function memoryClientGroup(client: MemoryClient): { id: string; label: string; clients: MemoryClient[] } {

@@ -3229,7 +3229,16 @@ fn antigravity_transcripts_replace_index_cards() {
     let adapter = AntigravityAdapter::new().with_custom_root(gemini.clone());
     assert_eq!(
         adapter.data_roots(),
-        vec![db.clone(), desktop.clone(), ide.clone(), cli_brain.clone()]
+        vec![
+            gemini.join("antigravity").join("conversation_summaries.db"),
+            gemini
+                .join("antigravity-ide")
+                .join("conversation_summaries.db"),
+            db.clone(),
+            desktop.clone(),
+            ide.clone(),
+            cli_brain.clone(),
+        ]
     );
     let mut refs = adapter.list_session_files().expect("antigravity list");
     refs.sort_by(|a, b| (&a.native_id, &a.file_path).cmp(&(&b.native_id, &b.file_path)));
@@ -3376,11 +3385,82 @@ fn antigravity_transcripts_replace_index_cards() {
     // 自定义 location 的其余形状:单个 brain、app 数据目录、索引所在目录
     let roots = |dir: PathBuf| AntigravityAdapter::new().with_custom_root(dir).data_roots();
     assert_eq!(roots(ide.clone()), vec![ide.clone()]);
-    assert_eq!(roots(gemini.join("antigravity-ide")), vec![ide.clone()]);
+    assert_eq!(
+        roots(gemini.join("antigravity-ide")),
+        vec![
+            gemini
+                .join("antigravity-ide")
+                .join("conversation_summaries.db"),
+            ide.clone(),
+        ]
+    );
     assert_eq!(
         roots(gemini.join("antigravity-cli")),
         vec![db.clone(), cli_brain.clone()]
     );
+}
+
+/// 桌面端(`~/.gemini/antigravity/conversation_summaries.db`)自带索引库而 CLI 索引库为空时,
+/// 转录必须从桌面端索引库解析出真实 workspace,而不是落到 Unknown project。
+#[test]
+fn antigravity_reads_desktop_and_ide_index_databases() {
+    setup();
+    let tmp = tempfile::tempdir().unwrap();
+    let gemini = tmp.path().join(".gemini");
+    // CLI 索引库存在但为空(真机上桌面端与 CLI 共存时的常见形态)
+    common::build_antigravity_index(&gemini, &[]);
+    // 桌面端索引库有会话的 workspace_uris
+    let desktop_dir = gemini.join("antigravity");
+    fs::create_dir_all(&desktop_dir).unwrap();
+    let desktop_db = desktop_dir.join("conversation_summaries.db");
+    let conn = rusqlite::Connection::open(&desktop_db).unwrap();
+    conn.execute_batch(
+        r#"
+        CREATE TABLE conversation_summaries (
+            conversation_id text PRIMARY KEY,
+            title text NOT NULL DEFAULT "",
+            preview text NOT NULL DEFAULT "",
+            step_count integer NOT NULL DEFAULT 0,
+            last_modified_time datetime NOT NULL,
+            workspace_uris text NOT NULL,
+            parent_conversation_id text NOT NULL DEFAULT "",
+            nesting_depth integer NOT NULL DEFAULT 0,
+            app_data_dir text NOT NULL DEFAULT ""
+        );
+        INSERT INTO conversation_summaries
+            (conversation_id, title, preview, step_count, last_modified_time,
+             workspace_uris, parent_conversation_id, nesting_depth, app_data_dir)
+        VALUES
+            ('desk-1', '', 'Check project status', 2, '2026-12-03 12:00:00.000000+00:00',
+             '["file:///Users/tester/github/AgentRouter"]', '', 0, 'antigravity');
+        "#,
+    )
+    .unwrap();
+
+    // 转录里没有任何 Cwd / Active Document,全靠桌面端索引库的 workspace_uris
+    let logs = desktop_dir
+        .join("brain")
+        .join("desk-1")
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    let transcript = logs.join("transcript.jsonl");
+    fs::write(
+        &transcript,
+        concat!(
+            r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-03T12:00:00Z","content":"<USER_REQUEST>Check project</USER_REQUEST>"}"#,
+            "\n",
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-03T12:00:02Z","content":"Done."}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+
+    let adapter = AntigravityAdapter::new().with_custom_root(gemini);
+    let r = adapter.file_ref(&transcript).expect("desk-1 transcript");
+    let s = adapter.parse_session(&r).expect("desk-1 parse_session");
+    assert_eq!(s.meta.project_path, "/Users/tester/github/AgentRouter");
+    assert_eq!(s.meta.project_name, "AgentRouter");
 }
 
 // ---------------------------------------------------------------- seq 契约

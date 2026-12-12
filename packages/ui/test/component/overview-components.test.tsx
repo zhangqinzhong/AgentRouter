@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { formatCodexResetCardExpiry, formatCodexResetCardNumber } from "@agentrouter/ui/pages/home/components/overview-accounts.tsx";
 import { OverviewStatisticsResetDialog, OverviewView } from "@agentrouter/ui/pages/home/components/overview.tsx";
 import { breakdownBrandIconUrl, OverviewBreakdowns } from "@agentrouter/ui/pages/home/components/overview-breakdown.tsx";
+import { ProviderIcon } from "@agentrouter/ui/vendor/tokentracker/ui/dashboard/components/ProviderIcon.jsx";
 import { adaptSeriesToTrendRows, overviewTrendFromTo } from "@agentrouter/ui/pages/home/components/overview-trend.tsx";
 import { completeTrendPoints, trendAxisTicks } from "@agentrouter/ui/pages/home/components/usage-trend-line.tsx";
 import { AppI18nContext, appCopy } from "@agentrouter/ui/pages/home/shared/i18n.tsx";
@@ -684,4 +685,50 @@ test("OverviewBreakdowns shows empty state for zero-only model usage", () => {
   assert.match(html, /No model usage yet/);
   assert.match(html, /0 Models/);
   assert.doesNotMatch(html, /unknown/);
+});
+
+test("OverviewBreakdowns renders brand icons for Antigravity and all bundled local clients", () => {
+  const imageBackedClients = [
+    "Antigravity", "Codex", "Claude Code", "Claude Official", "Claude Science",
+    "Cursor", "GitHub Copilot", "OpenCode", "OpenClaw", "Qoder", "Qoder CN",
+    "Kiro", "Kiro CLI", "Hermes", "CodeBuddy", "WorkBuddy", "oh-my-pi", "pi",
+    "Kilo Code", "LM Studio", "AStudio", "Every Code", "Command Code",
+    "Devin", "Reasonix", "Unsloth", "AnythingLLM", "DeepSeek Harness",
+    "MiMo", "ZCode", "Grok", "Grok Bot", "Gemini", "Kimi", "Kimi Code",
+  ];
+  for (const client of imageBackedClients) {
+    assert.ok(breakdownBrandIconUrl(client), `${client} should resolve to a bundled brand icon URL`);
+  }
+
+  const inlineClients = ["Zed", "Goose", "Droid", "Craft", "Roo Code"];
+  const allClients = [...imageBackedClients, ...inlineClients];
+  const stats = usageStats("7d", {
+    clientModels: allClients.map((client, index) =>
+      usageRow(`client-${index}`, client, { client, totalTokens: 1000 - index })
+    ),
+  });
+  const html = renderToStaticMarkup(<OverviewBreakdowns providers={[]} usageStats={stats} />);
+  const section = html.slice(html.indexOf("Client activity"));
+  assert.match(section, /antigravity[^"]*\.svg/);
+  for (const client of inlineClients) {
+    assert.ok(section.includes(`>${client}</span>`), `${client} should render in Client activity`);
+  }
+  const iconCount = (section.match(/<(?:img|svg)\b/g) ?? []).length;
+  assert.equal(iconCount, allClients.length, "every supported client should render an img or svg icon instead of a letter fallback");
+  assert.match(section, /dark:invert[^>]*src="[^"]*cursor[^"]*\.svg"|src="[^"]*cursor[^"]*\.svg"[^>]*dark:invert/);
+});
+
+test("ProviderIcon resolves aliased local sources and dark-mode Devin mark without placeholder", () => {
+  for (const source of [
+    "ANTIGRAVITY", "KIRO-CLI", "KIMI-CODE", "GROKBOT", "CLAUDE CODE",
+    "CLAUDE OFFICIAL", "GITHUB COPILOT", "OH-MY-PI", "DEEPSEEK HARNESS",
+    "ROO CODE", "QODER CN", "LM STUDIO", "EVERY CODE", "KILO CODE",
+    "ASTUDIO", "COMMAND CODE", "DEVIN", "ZED",
+  ]) {
+    const html = renderToStaticMarkup(<ProviderIcon provider={source} size={16} />);
+    assert.doesNotMatch(html, /stroke-dasharray="3 3"/, `${source} should not render placeholder circle`);
+    if (source === "DEVIN") {
+      assert.match(html, /dark:invert/);
+    }
+  }
 });

@@ -337,4 +337,120 @@ describe("Antigravity 2.34 limits", () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("merges local Gemini buckets with remote plan when remote summary omits Gemini", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tokentracker-antigravity-partial-remote-"));
+    try {
+      const daemonDir = path.join(tmp, ".gemini", "antigravity", "daemon");
+      fs.mkdirSync(daemonDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(daemonDir, "hub_18765.json"),
+        JSON.stringify({
+          pid: 654,
+          httpPort: 18765,
+          httpsPort: 18766,
+          csrfToken: "hub-token",
+        }),
+        "utf8",
+      );
+      const nowMs = Date.parse("2026-08-31T08:00:00.000Z");
+      const securityRunner = () => ({
+        status: 0,
+        stdout: JSON.stringify({
+          access_token: "test-access-token",
+          expiry_timestamp: Math.floor((nowMs + 3600_000) / 1000),
+        }),
+      });
+      const fetchImpl = async (url) => {
+        if (String(url).includes("retrieveUserQuotaSummary")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              groups: [
+                {
+                  displayName: "Claude and GPT models",
+                  buckets: [
+                    { bucketId: "3p-weekly", remainingFraction: 1 },
+                    { bucketId: "3p-5h", remainingFraction: 1 },
+                  ],
+                },
+              ],
+            }),
+          };
+        }
+        if (String(url).includes("loadCodeAssist")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ paidTier: { name: "Google AI Pro" } }),
+          };
+        }
+        throw new Error(`unexpected fetch ${url}`);
+      };
+      const commandRunner = (command) => {
+        if (command === "/bin/ps") {
+          return {
+            stdout: "654 agy --hub --hub-port=18765 --https_server_port=18766 --app_data_dir antigravity --subclient_type hub\n",
+            status: 0,
+          };
+        }
+        if (command === binaryProbe) {
+          return { stdout: "/usr/bin/lsof\n", status: 0 };
+        }
+        if (String(command).endsWith("lsof")) {
+          return {
+            stdout: "agy 654 me 22u IPv4 0x123 0t0 TCP 127.0.0.1:18766 (LISTEN)\n",
+            status: 0,
+          };
+        }
+        return { stdout: "", stderr: "", status: 1 };
+      };
+      const requestFn = async ({ path: requestPath, csrfToken }) => {
+        if (requestPath.includes("GetStatus") && csrfToken === "hub-token") {
+          return { ok: true };
+        }
+        if (requestPath.includes("RetrieveUserQuotaSummary") && csrfToken === "hub-token") {
+          return { response: antigravityQuotaSummaryPayload() };
+        }
+        throw new Error(`unexpected ${requestPath}`);
+      };
+
+      const merged = await fetchAntigravityLimits({
+        platform: "darwin",
+        home: tmp,
+        securityRunner,
+        fetchImpl,
+        commandRunner,
+        requestFn,
+        nowMs,
+      });
+
+      assert.equal(merged.configured, true);
+      assert.equal(merged.error, null);
+      assert.equal(merged.account_plan, "Google AI Pro");
+      assert.equal(merged.primary_window.used_percent, 42);
+      assert.equal(merged.secondary_window.used_percent, 18);
+      assert.equal(merged.tertiary_window.used_percent, 60);
+      assert.equal(merged.quaternary_window.used_percent, 10);
+
+      // When the local daemon is not running, fall back to the partial remote windows.
+      const remoteOnly = await fetchAntigravityLimits({
+        platform: "darwin",
+        home: tmp,
+        securityRunner,
+        fetchImpl,
+        commandRunner: () => ({ stdout: "", status: 0 }),
+        nowMs,
+      });
+      assert.equal(remoteOnly.configured, true);
+      assert.equal(remoteOnly.error, null);
+      assert.equal(remoteOnly.account_plan, "Google AI Pro");
+      assert.equal(remoteOnly.primary_window.used_percent, 0);
+      assert.equal(remoteOnly.secondary_window.used_percent, 0);
+      assert.equal(remoteOnly.tertiary_window, null);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

@@ -6,6 +6,7 @@ const labels: Record<string, string[]> = {
   grokbot: ['Weekly'], codex: ['Primary quota', 'Secondary quota'], cursor: ['Plan', 'Auto', 'API', 'Grok bot'],
   copilot: ['Premium', 'Chat'], zcode: ['GLM-5.2', 'GLM-5-Turbo'], gemini: ['Pro', 'Flash', 'Lite'],
   kimi: ['Weekly', '5h', 'Total'], kiro: ['Monthly', 'Bonus'],
+  antigravity: ['Claude 7d', 'Claude 5h', 'Gemini 7d', 'Gemini 5h'],
   opencodeGo: ['5h', 'Weekly', 'Monthly'], commandCode: ['5h', 'Weekly'],
 };
 const record = (value: unknown): Record<string, unknown> => value && typeof value === 'object' ? value as Record<string, unknown> : {};

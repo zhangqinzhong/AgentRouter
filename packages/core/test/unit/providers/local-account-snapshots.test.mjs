@@ -19,3 +19,9 @@ test('Grok product usage is a share of the pool, not a remaining quota',()=>{
  const share=snapshot.meters.find(m=>m.id==='product_GrokBot');
  assert.equal(share.used,12);assert.equal(share.remaining,undefined);assert.equal(share.displayMode,'used-share');
 });
+
+test('Antigravity snapshot labels Claude and Gemini 7d/5h windows distinctly',()=>{
+ const [snapshot]=localQuotaSnapshots({antigravity:{configured:true,plan_label:'Google AI Pro',primary_window:{used_percent:0},secondary_window:{used_percent:0},tertiary_window:{used_percent:32,reset_at:'2026-12-10T12:26:58.000Z'},quaternary_window:{used_percent:59,reset_at:'2026-12-04T07:09:52.000Z'}}});
+ assert.equal(snapshot.displayName,'Antigravity Google AI Pro');
+ assert.deepEqual(snapshot.meters.map(m=>[m.label,m.remaining]),[['Claude 7d',100],['Claude 5h',100],['Gemini 7d',68],['Gemini 5h',41]]);
+});
