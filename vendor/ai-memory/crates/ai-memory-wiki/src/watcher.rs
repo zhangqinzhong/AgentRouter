@@ -1039,14 +1039,14 @@ async fn reconcile_at(
 ) -> WikiResult<ReconcileStats> {
     let root = wiki.root().to_path_buf();
     // Walk all per-project subdirectories: <ws_uuid>/<proj_uuid>/
-    let project_dirs = tokio::task::spawn_blocking(move || walk_project_dirs(&root))
+    let scope_dirs = tokio::task::spawn_blocking(move || walk_scope_dirs(&root))
         .await
         .map_err(|e| WikiError::Io(std::io::Error::other(e.to_string())))??;
 
     let tombstones_enabled = wiki.reconcile_tombstones_deleted_pages();
     let mut stats = ReconcileStats::default();
     let mut next_fingerprints = IndexedFingerprints::with_capacity(indexed_fingerprints.len());
-    for (ws, proj, proj_root) in project_dirs {
+    for (ws, proj, proj_root) in scope_dirs.projects {
         // The directory name parses as a valid UUID pair, but that does not
         // mean the store knows the project. An orphan directory (e.g. a shell
         // the OKF migration seeded an index.md into, or a leftover from older
@@ -1167,14 +1167,19 @@ async fn reconcile_at(
     Ok(stats)
 }
 
-/// Walk `<wiki_root>` and return all `(WorkspaceId, ProjectId, proj_root)` tuples
-/// whose first two path segments parse as valid UUIDs.
-pub(crate) fn walk_project_dirs(
-    wiki_root: &Path,
-) -> WikiResult<Vec<(WorkspaceId, ProjectId, std::path::PathBuf)>> {
+#[derive(Default)]
+pub(crate) struct ScopeDirectories {
+    pub(crate) projects: Vec<(WorkspaceId, ProjectId, PathBuf)>,
+    pub(crate) workspaces: Vec<(WorkspaceId, PathBuf)>,
+}
+
+/// Walk the UUID-keyed workspace and project directories under the wiki root.
+pub(crate) fn walk_scope_dirs(wiki_root: &Path) -> WikiResult<ScopeDirectories> {
     let root_metadata = match std::fs::symlink_metadata(wiki_root) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ScopeDirectories::default());
+        }
         Err(error) => return Err(error.into()),
     };
     if crate::confinement::is_link_like(&root_metadata) {
@@ -1183,7 +1188,7 @@ pub(crate) fn walk_project_dirs(
             reason: "symbolic links and reparse points are not allowed in the wiki project tree",
         });
     }
-    let mut out = Vec::new();
+    let mut out = ScopeDirectories::default();
     let ws_read = match std::fs::read_dir(wiki_root) {
         Ok(r) => r,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
@@ -1219,8 +1224,9 @@ pub(crate) fn walk_project_dirs(
             let Ok(proj_id) = ProjectId::from_str(proj_str) else {
                 continue;
             };
-            out.push((ws_id, proj_id, proj_entry.path()));
+            out.projects.push((ws_id, proj_id, proj_entry.path()));
         }
+        out.workspaces.push((ws_id, ws_entry.path()));
     }
     Ok(out)
 }
@@ -2010,6 +2016,56 @@ mod tests {
             fingerprints.is_empty(),
             "a file that is gone leaves the fingerprint map",
         );
+    }
+
+    /// The #1975 skip is what stops a page with an invalid `relations:` target
+    /// from logging on every tick, and only the pass that indexes the file
+    /// logs: once per process for a stable file, and again after an edit.
+    #[tokio::test]
+    async fn reconcile_warns_about_an_invalid_relation_only_when_it_indexes_the_page() {
+        let (log, _guard, _companion) = crate::markdown::log_capture::capture_warns();
+        let (tmp, _store, wiki, ws, proj) = setup().await;
+        let dir = proj_dir(&tmp, ws, proj);
+        std::fs::create_dir_all(&dir).unwrap();
+        let page = dir.join("carrier.md");
+        std::fs::write(
+            &page,
+            "---\ntitle: Carrier\nrelations:\n  fixes: [\"notes/draft.txt\"]\n---\n\nfirst\n",
+        )
+        .unwrap();
+        let warnings = || {
+            log.text()
+                .lines()
+                .filter(|line| {
+                    line.contains("relation target is not a page") && line.contains("carrier.md")
+                })
+                .count()
+        };
+
+        let mut streaks = MissingStreaks::new();
+        let mut fingerprints = IndexedFingerprints::new();
+        let later = std::time::SystemTime::now() + Duration::from_secs(60);
+        reconcile_at(&wiki, &mut streaks, &mut fingerprints, later)
+            .await
+            .unwrap();
+        assert_eq!(warnings(), 1, "the indexing pass names the page once");
+
+        for _ in 0..3 {
+            reconcile_at(&wiki, &mut streaks, &mut fingerprints, later)
+                .await
+                .unwrap();
+        }
+        assert_eq!(warnings(), 1, "idle passes must stay silent");
+
+        std::fs::write(
+            &page,
+            "---\ntitle: Carrier\nrelations:\n  fixes: [\"notes/draft.txt\"]\n---\n\nsecond, longer\n",
+        )
+        .unwrap();
+        reconcile_at(&wiki, &mut streaks, &mut fingerprints, later)
+            .await
+            .unwrap();
+        assert_eq!(warnings(), 2, "an edited page is reported again");
     }
 
     /// Git's racily-clean rule for the #1975 skip: a fingerprint whose mtime

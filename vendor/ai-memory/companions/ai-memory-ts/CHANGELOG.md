@@ -25,8 +25,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `originalChars` / `storedChars` per field, plus `originalItems` /
   `storedItems` for handoff lists. Both stay `undefined` when nothing was cut.
   (#2411)
+- `recent` accepts `pathPrefix` (sent as `path_prefix`), matching the server's
+  new `memory_recent` argument that lists one page family before the limit. (#2501)
 
 ### Fixed
+
+- Kept the refreshed `capabilities()` result cached when an earlier probe
+  finishes after the refresh.
 
 - Waited for the active MCP handshake during a capability refresh so a
   superseded response cannot send a call without a stateful session ID. (#2047)
@@ -35,9 +40,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a body edit. `pages.write` and `pages.update` accept `appliesTo` and
   `enforcedBy` for profile entries. (#2207)
 
-- Pinned TypeDoc's transitive `minimatch` to 11.0.3, which fixes
-  GHSA-g3hv-75wg-m249 while preserving the generated API documentation on
-  Node 22 and 24.
+- Pinned TypeDoc's transitive `minimatch` to `^11.0.10` (`11.0.10`), which fixes
+  GHSA-g3hv-75wg-m249 and GHSA-cf2h-pxjq-68xw while preserving the generated API
+  documentation on Node 22 and 24.
 
 - Capability initialization is owned by the client rather than its first
   caller. Concurrent callers now wait with independent abort signals and

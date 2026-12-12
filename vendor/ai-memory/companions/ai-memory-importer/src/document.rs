@@ -396,7 +396,22 @@ fn plan_document(
     validate_planned_path(&destination_path, &prefix)?;
 
     let extracted = extract(format, path, &bytes)?;
-    let sanitized = sanitize_external_text(&normalize_text(&extracted));
+    let extension = path.extension().unwrap_or_default();
+    let normalized = if format == DocumentFormat::Markdown
+        || extension.eq_ignore_ascii_case("csv")
+        || extension.eq_ignore_ascii_case("tsv")
+    {
+        // Whitespace can carry Markdown syntax or delimited field data.
+        // The page template supplies the final line ending.
+        let mut text = extracted.replace("\r\n", "\n").replace('\r', "\n");
+        if text.ends_with('\n') {
+            text.pop();
+        }
+        text
+    } else {
+        normalize_text(&extracted)
+    };
+    let sanitized = sanitize_external_text(&normalized);
     if sanitized.trim().is_empty() {
         let hint = if format == DocumentFormat::Pdf {
             "; image-only PDFs need OCR before import"
@@ -528,6 +543,12 @@ fn extract_pdf(bytes: &[u8]) -> Result<String> {
         .map_err(|_| anyhow!("PDF text extractor panicked on the input; refusing the document"))?
 }
 
+fn has_extractable_text(raw: &str) -> bool {
+    !sanitize_external_text(&normalize_text(raw))
+        .trim()
+        .is_empty()
+}
+
 fn extract_pdf_inner(bytes: &[u8]) -> Result<String> {
     extract_pdf_inner_with_limit(bytes, MAX_PDF_STREAM_BYTES)
 }
@@ -541,13 +562,19 @@ fn extract_pdf_inner_with_limit(bytes: &[u8], max_stream_bytes: usize) -> Result
         bail!("PDF has {page_count} pages; maximum is {MAX_PDF_PAGES}");
     }
     let mut output = String::new();
+    let mut has_text = false;
     for (index, page_number) in pages.keys().enumerate() {
         let page = document
             .extract_text_with_limit(&[*page_number], max_stream_bytes)
             .with_context(|| format!("extract PDF page {}", index + 1))?;
+        has_text |= has_extractable_text(&page);
         push_bounded(&mut output, &format!("## Page {}\n\n", index + 1))?;
         push_bounded(&mut output, &page)?;
         push_bounded(&mut output, "\n\n")?;
+    }
+    // Generated page headings do not count as extractable text.
+    if !has_text {
+        output.clear();
     }
     Ok(output)
 }
@@ -555,6 +582,8 @@ fn extract_pdf_inner_with_limit(bytes: &[u8], max_stream_bytes: usize) -> Result
 fn extract_docx(bytes: &[u8]) -> Result<String> {
     let mut archive = ZipArchive::new(Cursor::new(bytes)).context("open DOCX archive")?;
     let mut output = String::new();
+    let mut saw_part = false;
+    let mut has_text = false;
     for (name, heading) in [
         ("word/document.xml", None),
         ("word/footnotes.xml", Some("## Footnotes\n\n")),
@@ -563,14 +592,24 @@ fn extract_docx(bytes: &[u8]) -> Result<String> {
         let Some(xml) = read_zip_entry(&mut archive, name)? else {
             continue;
         };
+        saw_part = true;
+        let text = xml_text(&xml)?;
+        let part_has_text = has_extractable_text(&text);
+        has_text |= part_has_text;
         if let Some(heading) = heading {
+            if !part_has_text {
+                continue;
+            }
             push_bounded(&mut output, heading)?;
         }
-        push_bounded(&mut output, &xml_text(&xml)?)?;
+        push_bounded(&mut output, &text)?;
         push_bounded(&mut output, "\n\n")?;
     }
-    if output.is_empty() {
+    if !saw_part {
         bail!("DOCX archive has no word/document.xml text");
+    }
+    if !has_text {
+        output.clear();
     }
     Ok(output)
 }
@@ -583,12 +622,15 @@ fn extract_pptx(bytes: &[u8]) -> Result<String> {
         .ok_or_else(|| anyhow!("PPTX archive has no presentation relationships"))?;
     let slides = pptx_slide_order(&presentation, &relationships)?;
     let mut output = String::new();
+    let mut has_text = false;
     for (position, name) in slides.into_iter().enumerate() {
         let Some(xml) = read_zip_entry(&mut archive, &name)? else {
             bail!("PPTX slide relationship points to missing entry {name:?}");
         };
+        let slide_text = xml_text(&xml)?;
+        has_text |= has_extractable_text(&slide_text);
         push_bounded(&mut output, &format!("## Slide {}\n\n", position + 1))?;
-        push_bounded(&mut output, &xml_text(&xml)?)?;
+        push_bounded(&mut output, &slide_text)?;
         push_bounded(&mut output, "\n\n")?;
         let number = numbered_part(&name, "ppt/slides/slide", ".xml")?;
         let relationships = format!("ppt/slides/_rels/slide{number}.xml.rels");
@@ -597,15 +639,16 @@ fn extract_pptx(bytes: &[u8]) -> Result<String> {
             && let Some(xml) = read_zip_entry(&mut archive, &notes)?
         {
             let text = xml_text(&xml)?;
-            if !text.trim().is_empty() {
+            if has_extractable_text(&text) {
+                has_text = true;
                 push_bounded(&mut output, "### Speaker notes\n\n")?;
                 push_bounded(&mut output, &text)?;
                 push_bounded(&mut output, "\n\n")?;
             }
         }
     }
-    if output.is_empty() {
-        bail!("PPTX archive has no slide text");
+    if !has_text {
+        output.clear();
     }
     Ok(output)
 }
@@ -629,6 +672,7 @@ fn extract_xlsx(bytes: &[u8]) -> Result<String> {
     };
     let mut output = String::new();
     let mut cells = 0_usize;
+    let mut has_text = false;
     for (name, path) in sheets {
         let xml = read_zip_entry(&mut archive, &path)?.ok_or_else(|| {
             anyhow!("XLSX worksheet relationship points to missing entry {path:?}")
@@ -637,8 +681,11 @@ fn extract_xlsx(bytes: &[u8]) -> Result<String> {
             &mut output,
             &format!("## Sheet: {}\n\n", one_line(&name, 120)),
         )?;
-        extract_xlsx_sheet(&xml, &shared_strings, &mut cells, &mut output)?;
+        has_text |= extract_xlsx_sheet(&xml, &shared_strings, &mut cells, &mut output)?;
         push_bounded(&mut output, "\n")?;
+    }
+    if !has_text {
+        output.clear();
     }
     Ok(output)
 }
@@ -887,7 +934,7 @@ fn extract_xlsx_sheet(
     shared_strings: &[String],
     cells: &mut usize,
     output: &mut String,
-) -> Result<()> {
+) -> Result<bool> {
     extract_xlsx_sheet_with_limit(xml, shared_strings, cells, output, MAX_WORKING_TEXT_BYTES)
 }
 
@@ -941,11 +988,7 @@ fn xlsx_cell_meta(
 /// Cells without a reference stay sequential. A backwards or duplicate
 /// reference emits nothing extra. A gap past [`MAX_XLSX_OMITTED_COLUMNS`]
 /// stays a single separator.
-fn xlsx_omitted_columns(previous: Option<u32>, column: Option<u32>) -> u32 {
-    let Some(column) = column else {
-        return 0;
-    };
-    let expected = previous.map_or(0, |seen| seen.saturating_add(1));
+fn xlsx_omitted_columns(expected: u32, column: u32) -> u32 {
     let Some(gap) = column.checked_sub(expected) else {
         return 0;
     };
@@ -959,13 +1002,16 @@ fn xlsx_omitted_columns(previous: Option<u32>, column: Option<u32>) -> u32 {
 fn push_xlsx_cell(
     output: &mut String,
     row_cells: &mut usize,
-    previous: &mut Option<u32>,
+    next_column: &mut u32,
     column: Option<u32>,
     value: &str,
     max_output_bytes: usize,
 ) -> Result<()> {
+    // An omitted r means the next column, starting at A in each row (MS-OI29500 §2.1.590c).
+    // https://learn.microsoft.com/en-us/openspecs/office_standards/ms-oi29500/2fd4e47f-0965-4c60-95bd-cff980b6c325
+    let column = column.unwrap_or(*next_column);
     let mut leading = *row_cells == 0;
-    for _ in 0..xlsx_omitted_columns(*previous, column) {
+    for _ in 0..xlsx_omitted_columns(*next_column, column) {
         push_bounded_with_limit(
             output,
             if leading { "    " } else { "\t" },
@@ -983,7 +1029,7 @@ fn push_xlsx_cell(
         push_bounded_with_limit(output, value, max_output_bytes)?;
     }
     *row_cells += 1;
-    *previous = column.or_else(|| previous.map(|seen| seen.saturating_add(1)));
+    *next_column = column.saturating_add(1);
     Ok(())
 }
 
@@ -993,12 +1039,13 @@ fn extract_xlsx_sheet_with_limit(
     cells: &mut usize,
     output: &mut String,
     max_output_bytes: usize,
-) -> Result<()> {
+) -> Result<bool> {
     let mut reader = XmlReader::from_str(xml);
     let mut row_cells = None::<usize>;
-    let mut previous_column = None::<u32>;
+    let mut next_column = 0;
     let mut cell = None::<(Option<String>, String, Option<u32>)>;
     let mut capture_value = false;
+    let mut has_text = false;
     // Inline strings use the same phonetic markup as shared strings.
     let mut phonetic_depth = 0_usize;
     loop {
@@ -1008,7 +1055,7 @@ fn extract_xlsx_sheet_with_limit(
                     bail!("nested XLSX row");
                 }
                 row_cells = Some(0);
-                previous_column = None;
+                next_column = 0;
             }
             Event::Start(tag) if tag.local_name().as_ref() == "c" => {
                 if cell.is_some() {
@@ -1037,7 +1084,7 @@ fn extract_xlsx_sheet_with_limit(
                 push_xlsx_cell(
                     output,
                     row_cells,
-                    &mut previous_column,
+                    &mut next_column,
                     column,
                     "",
                     max_output_bytes,
@@ -1090,13 +1137,14 @@ fn extract_xlsx_sheet_with_limit(
                 } else {
                     Cow::Owned(one_line(&raw, 4_096))
                 };
+                has_text |= has_extractable_text(&value);
                 let row_cells = row_cells
                     .as_mut()
                     .ok_or_else(|| anyhow!("XLSX cell appears outside a row"))?;
                 push_xlsx_cell(
                     output,
                     row_cells,
-                    &mut previous_column,
+                    &mut next_column,
                     column,
                     &value,
                     max_output_bytes,
@@ -1118,7 +1166,7 @@ fn extract_xlsx_sheet_with_limit(
     if row_cells.is_some() || cell.is_some() {
         bail!("unterminated XLSX row or cell");
     }
-    Ok(())
+    Ok(has_text)
 }
 
 fn pptx_notes_target(relationships: &str) -> Result<Option<String>> {
@@ -1266,7 +1314,7 @@ fn clean_transcript_markup(line: &str, webvtt: bool) -> String {
             return output;
         };
         let candidate = &after_start[..end];
-        if !is_transcript_tag(candidate) {
+        if !is_transcript_tag(candidate, webvtt) {
             output.push('<');
             rest = after_start;
             continue;
@@ -1277,8 +1325,18 @@ fn clean_transcript_markup(line: &str, webvtt: bool) -> String {
     output
 }
 
-fn is_transcript_tag(value: &str) -> bool {
+fn is_transcript_tag(value: &str, webvtt: bool) -> bool {
     let value = value.trim_start_matches('/');
+    // SubRip uses font tags for text styling and allows HTML-like attributes.
+    // Match the complete tag name so literal text such as `<font-size>` stays.
+    if !webvtt
+        && value
+            .split_ascii_whitespace()
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case("font"))
+    {
+        return true;
+    }
     let name = value
         .split(|ch: char| ch.is_whitespace() || ch == '.' || ch == ':')
         .next()
@@ -1587,6 +1645,10 @@ mod tests {
     }
 
     fn write_pdf(path: &Path, text: &str) {
+        write_pdf_pages(path, &[text]);
+    }
+
+    fn write_pdf_pages(path: &Path, pages: &[&str]) {
         let mut document = Document::with_version("1.5");
         let pages_id = document.new_object_id();
         let font_id = document.add_object(dictionary! {
@@ -1597,30 +1659,34 @@ mod tests {
         let resources_id = document.add_object(dictionary! {
             "Font" => dictionary! { "F1" => font_id },
         });
-        let content = Content {
-            operations: vec![
-                Operation::new("BT", vec![]),
-                Operation::new("Tf", vec!["F1".into(), 12.into()]),
-                Operation::new("Td", vec![72.into(), 720.into()]),
-                Operation::new("Tj", vec![Object::string_literal(text)]),
-                Operation::new("ET", vec![]),
-            ],
-        };
-        let content_id = document.add_object(Stream::new(
-            dictionary! {},
-            content.encode().expect("encode PDF content"),
-        ));
-        let page_id = document.add_object(dictionary! {
-            "Type" => "Page",
-            "Parent" => pages_id,
-            "Contents" => content_id,
-        });
+        let mut kids = Vec::with_capacity(pages.len());
+        for text in pages {
+            let content = Content {
+                operations: vec![
+                    Operation::new("BT", vec![]),
+                    Operation::new("Tf", vec!["F1".into(), 12.into()]),
+                    Operation::new("Td", vec![72.into(), 720.into()]),
+                    Operation::new("Tj", vec![Object::string_literal(*text)]),
+                    Operation::new("ET", vec![]),
+                ],
+            };
+            let content_id = document.add_object(Stream::new(
+                dictionary! {},
+                content.encode().expect("encode PDF content"),
+            ));
+            let page_id = document.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "Contents" => content_id,
+            });
+            kids.push(page_id.into());
+        }
         document.objects.insert(
             pages_id,
             Object::Dictionary(dictionary! {
                 "Type" => "Pages",
-                "Kids" => vec![page_id.into()],
-                "Count" => 1,
+                "Kids" => kids,
+                "Count" => i64::try_from(pages.len()).expect("page count fits i64"),
                 "Resources" => resources_id,
                 "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
             }),
@@ -1735,6 +1801,53 @@ mod tests {
         )
         .unwrap();
         assert_eq!(titled.title, "token=[REDACTED]");
+    }
+
+    #[test]
+    fn markdown_plan_preserves_code_blocks_and_hard_line_breaks() {
+        let temp = TempDir::new().unwrap();
+        let content = "    # Indented code\n\nfirst line  \nsecond line\n\n```text\nA\n\n\nB\n```";
+        for name in ["guide.md", "guide.MARKDOWN"] {
+            let file = temp.path().join(name);
+            fs::write(&file, format!("{content}\n").replace('\n', "\r\n")).unwrap();
+            let plan = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap();
+            assert!(
+                plan.body
+                    .contains(&format!("## Extracted content\n\n{content}\n\n")),
+                "{name}: {:?}",
+                plan.body
+            );
+            assert_eq!(plan.extracted_bytes, content.len());
+        }
+    }
+
+    #[test]
+    fn delimited_text_keeps_empty_cells_and_whitespace_in_quoted_fields() {
+        let temp = TempDir::new().unwrap();
+        for (filename, source, expected) in [
+            (
+                "quarters.TSV",
+                "\u{feff}\tQ1\tQ2\r\nRevenue\t17\t\r\n\t\t\r\n\t\t\r\n",
+                "\tQ1\tQ2\nRevenue\t17\t\n\t\t\n\t\t",
+            ),
+            (
+                "notes.csv",
+                "name,notes\r\nA,\"line one  \r\n\r\n\r\nline four\"\r\n",
+                "name,notes\nA,\"line one  \n\n\nline four\"",
+            ),
+        ] {
+            let file = temp.path().join(filename);
+            fs::write(&file, source).unwrap();
+            let plan = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap();
+            assert_eq!(plan.format, DocumentFormat::Text);
+            assert!(
+                plan.body
+                    .contains(&format!("## Extracted content\n\n{expected}\n\n")),
+                "{filename}: {:?}",
+                plan.body
+            );
+            assert_eq!(plan.extracted_bytes, expected.len());
+        }
     }
 
     #[test]
@@ -1872,6 +1985,194 @@ mod tests {
     }
 
     #[test]
+    fn pdf_without_text_reports_the_ocr_hint() {
+        let temp = TempDir::new().unwrap();
+        let file = temp.path().join("blank.pdf");
+        for payload in ["", "  ", "\x01\x07"] {
+            write_pdf(&file, payload);
+            let error = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap_err();
+            assert!(
+                error.to_string().contains("image-only PDFs need OCR"),
+                "payload {payload:?}: {error:#}"
+            );
+        }
+
+        let mixed = temp.path().join("mixed.pdf");
+        write_pdf_pages(&mixed, &["  ", "Second page text"]);
+        let plan = plan_document(&mixed, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap();
+        let page_one = plan.body.find("## Page 1").unwrap();
+        let page_two = plan.body.find("## Page 2\n\nSecond page text").unwrap();
+        assert!(page_one < page_two, "{}", plan.body);
+    }
+
+    #[test]
+    fn docx_without_extractable_text_fails_closed_even_with_separator_footnotes() {
+        let temp = TempDir::new().unwrap();
+        let image_only = temp.path().join("scan.docx");
+        let separator_footnotes = r#"<w:footnotes xmlns:w="w"><w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:footnote></w:footnotes>"#;
+        let separator_endnotes = r#"<w:endnotes xmlns:w="w"><w:endnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:endnote></w:endnotes>"#;
+        write_zip(
+            &image_only,
+            &[
+                (
+                    "word/document.xml",
+                    r#"<w:document xmlns:w="w"><w:body><w:p><w:r><w:drawing/></w:r></w:p></w:body></w:document>"#,
+                ),
+                ("word/footnotes.xml", separator_footnotes),
+                ("word/endnotes.xml", separator_endnotes),
+            ],
+        );
+        let error = plan_document(&image_only, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("document contained no extractable text"),
+            "{error:#}"
+        );
+
+        let with_notes = temp.path().join("notes.docx");
+        write_zip(
+            &with_notes,
+            &[
+                (
+                    "word/document.xml",
+                    r#"<w:document xmlns:w="w"><w:body><w:p><w:r><w:t>Body text</w:t></w:r></w:p></w:body></w:document>"#,
+                ),
+                ("word/footnotes.xml", separator_footnotes),
+                (
+                    "word/endnotes.xml",
+                    r#"<w:endnotes xmlns:w="w"><w:endnote w:id="1"><w:p><w:r><w:t>Citation</w:t></w:r></w:p></w:endnote></w:endnotes>"#,
+                ),
+            ],
+        );
+        let plan = plan_document(&with_notes, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap();
+        assert!(plan.body.contains("Body text"), "{}", plan.body);
+        assert!(!plan.body.contains("## Footnotes"), "{}", plan.body);
+        assert!(
+            plan.body.contains("## Endnotes\n\nCitation"),
+            "{}",
+            plan.body
+        );
+    }
+
+    #[test]
+    fn pptx_without_extractable_text_fails_closed_and_mixed_slides_keep_numbering() {
+        let temp = TempDir::new().unwrap();
+        let empty_deck = temp.path().join("scan.pptx");
+        write_zip(
+            &empty_deck,
+            &[
+                (
+                    "ppt/presentation.xml",
+                    r#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>"#,
+                ),
+                (
+                    "ppt/_rels/presentation.xml.rels",
+                    r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>"#,
+                ),
+                (
+                    "ppt/slides/slide1.xml",
+                    "<p:sld xmlns:p=\"p\"><p:cSld><p:spTree/></p:cSld></p:sld>",
+                ),
+                (
+                    "ppt/slides/_rels/slide1.xml.rels",
+                    r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/></Relationships>"#,
+                ),
+                (
+                    "ppt/notesSlides/notesSlide1.xml",
+                    "<p:notes xmlns:p=\"p\"><p><t>\u{0001}   </t></p></p:notes>",
+                ),
+            ],
+        );
+        let error = plan_document(&empty_deck, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("document contained no extractable text"),
+            "{error:#}"
+        );
+
+        let mixed_deck = temp.path().join("mixed.pptx");
+        write_zip(
+            &mixed_deck,
+            &[
+                (
+                    "ppt/presentation.xml",
+                    r#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId2"/></p:sldIdLst></p:presentation>"#,
+                ),
+                (
+                    "ppt/_rels/presentation.xml.rels",
+                    r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/></Relationships>"#,
+                ),
+                (
+                    "ppt/slides/slide1.xml",
+                    "<p:sld xmlns:p=\"p\"><p:cSld><p:spTree/></p:cSld></p:sld>",
+                ),
+                (
+                    "ppt/slides/slide2.xml",
+                    "<p:sld xmlns:p=\"p\"><p><t>Second slide fact</t></p></p:sld>",
+                ),
+            ],
+        );
+        let plan = plan_document(&mixed_deck, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap();
+        let slide_one = plan.body.find("## Slide 1").unwrap();
+        let slide_two = plan.body.find("## Slide 2\n\nSecond slide fact").unwrap();
+        assert!(slide_one < slide_two, "{}", plan.body);
+    }
+
+    #[test]
+    fn xlsx_without_extractable_cells_fails_closed_and_mixed_sheets_keep_order() {
+        let temp = TempDir::new().unwrap();
+        let empty_book = temp.path().join("empty.xlsx");
+        let workbook = r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Summary" sheetId="1" r:id="rId1"/><sheet name="Totals" sheetId="2" r:id="rId2"/></sheets></workbook>"#;
+        let relationships = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>"#;
+        write_zip(
+            &empty_book,
+            &[
+                ("xl/workbook.xml", workbook),
+                ("xl/_rels/workbook.xml.rels", relationships),
+                (
+                    "xl/worksheets/sheet1.xml",
+                    r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>"#,
+                ),
+                (
+                    "xl/worksheets/sheet2.xml",
+                    "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\"/><c r=\"B1\" t=\"inlineStr\"><is><t>\u{0001}   </t></is></c></row></sheetData></worksheet>",
+                ),
+            ],
+        );
+        let error = plan_document(&empty_book, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("document contained no extractable text"),
+            "{error:#}"
+        );
+
+        let mixed_book = temp.path().join("mixed.xlsx");
+        write_zip(
+            &mixed_book,
+            &[
+                ("xl/workbook.xml", workbook),
+                ("xl/_rels/workbook.xml.rels", relationships),
+                (
+                    "xl/worksheets/sheet1.xml",
+                    r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>"#,
+                ),
+                (
+                    "xl/worksheets/sheet2.xml",
+                    r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Revenue</t></is></c><c r="B1"><v>42</v></c></row></sheetData></worksheet>"#,
+                ),
+            ],
+        );
+        let plan = plan_document(&mixed_book, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap();
+        let summary = plan.body.find("## Sheet: Summary").unwrap();
+        let totals = plan.body.find("## Sheet: Totals").unwrap();
+        assert!(summary < totals, "{}", plan.body);
+        assert!(plan.body.contains("Revenue\t42"), "{}", plan.body);
+    }
+
+    #[test]
     fn pdf_refuses_content_stream_expansion_past_limit() {
         let temp = TempDir::new().unwrap();
         let file = temp.path().join("large-stream.pdf");
@@ -1977,6 +2278,22 @@ mod tests {
         assert_eq!(xlsx_column_index("AA10"), Some(26));
         assert_eq!(xlsx_column_index("XFD1048576"), Some(16_383));
         assert_eq!(xlsx_column_index("42"), None);
+    }
+
+    #[test]
+    fn xlsx_keeps_explicit_cells_aligned_after_implicit_columns() {
+        let sheet = r#"<worksheet><sheetData>
+            <row><c><v>1</v></c><c r="C1"><v>3</v></c></row>
+            <row><c/><c><v>2</v></c><c r="C2"><v>3</v></c></row>
+            <row><c r="B3"><v>2</v></c><c/><c r="D3"><v>4</v></c></row>
+            <row><c r="AZ4"><v>1</v></c><c><v>2</v></c><c r="BC4"><v>4</v></c></row>
+        </sheetData></worksheet>"#;
+        let mut output = String::new();
+        extract_xlsx_sheet(sheet, &[], &mut 0, &mut output).unwrap();
+        assert_eq!(
+            output,
+            "    1\t\t3\n    \t2\t3\n    \t2\t\t4\n    1\t2\t\t4\n"
+        );
     }
 
     #[test]
@@ -2316,6 +2633,28 @@ mod tests {
         assert_eq!(
             extract_transcript(input, false).unwrap().trim(),
             "AT&amp;T &lt;b&gt;literal&lt;/b&gt; &#65;"
+        );
+    }
+
+    #[test]
+    fn srt_strips_font_formatting_from_the_document_plan() {
+        let temp = TempDir::new().unwrap();
+        let file = temp.path().join("captions.srt");
+        fs::write(
+            &file,
+            concat!(
+                "1\n00:00:01,000 --> 00:00:02,000\n",
+                "<font color=\"#ff0000\"><b>Proceed now.</b></font>\n\n",
+                "2\n00:00:03,000 --> 00:00:04,000\n",
+                "<FONT FACE=\"Courier New\" SIZE=\"18\">Ready.</FONT> <font-size> 1 < 2\n",
+            ),
+        )
+        .unwrap();
+
+        let plan = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap();
+        assert!(
+            plan.body
+                .contains("Proceed now.\n\nReady. <font-size> 1 < 2")
         );
     }
 

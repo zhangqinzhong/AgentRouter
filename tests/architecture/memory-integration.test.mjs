@@ -14,7 +14,7 @@ test("memory is bundled for desktop, CLI, and Docker instead of downloaded at ru
 });
 
 test("memory keeps upstream provenance and exposes profile-scoped client integration", () => {
-  assert.match(read("vendor/ai-memory.UPSTREAM.md"), /e1abfd7158883647f90047d56979d4780d82106e/);
+  assert.match(read("vendor/ai-memory.UPSTREAM.md"), /6f5757cac1ca50b46481ae781d9f846d12a6607e/);
   assert.match(read("vendor/ai-memory/LICENSE"), /MIT License/);
   const ui = read("packages/ui/src/pages/home/components/memory.tsx");
   assert.doesNotMatch(ui, /<iframe|<webview|dangerouslySetInnerHTML/);

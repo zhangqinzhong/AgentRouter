@@ -239,9 +239,9 @@ without `extension` intentionally collapse to `other` with no source
 metadata.
 
 > **One-shot tip:** every snippet below is also reachable from the
-> CLI:
+> CLI (add `--tool-profile core` to register the compact 12-tool `/mcp?profile=core` surface):
 > ```bash
-> ai-memory install-mcp --client gemini-cli   # or cursor / claude-desktop / openclaw / omp / pi / antigravity-cli / grok / kimi-code / kiro-cli / command-code / swival / devin / zero / zcode / copilot-cli / vscode-copilot / zed / muse / dsh / cline / freebuff / prime-agent
+> ai-memory install-mcp --client gemini-cli   # or claude-code / codex / opencode / cursor / claude-desktop / openclaw / omp / pi / antigravity-cli / grok / kimi-code / kiro-cli / command-code / ibm-bob / qwen-code / qoder / workbuddy / swival / devin / zero / zcode / copilot-cli / droid / vscode-copilot / zed / muse / dsh / cline / freebuff / prime-agent / hermes
 > ```
 
 ---
@@ -436,8 +436,8 @@ write one, keeping in mind that `.github/mcp.json` is meant to be committed,
 so it should not carry a bearer token. `install-hooks --agent copilot-cli`
 run without `--server-url` reads the URL and token back from this entry.
 
-The hook installer wires the same ten events as Claude Code, `PostToolUseFailure`
-included, with PascalCase names, which makes Copilot send its VS Code/Claude-compatible
+The hook installer wires ten lifecycle events (`PostToolUseFailure` included,
+omitting `StopFailure` and `Interrupt`) with PascalCase names, which makes Copilot send its VS Code/Claude-compatible
 payload; native installs spool events locally and enforce capture exclusions. The
 `SessionStart` hook delivers the prior session's handoff: Copilot reads a
 top-level `additionalContext` from `SessionStart` stdout (not Claude Code's
@@ -2049,6 +2049,27 @@ curl -s 'http://127.0.0.1:49374/mcp?flavor=gemini' \
   | jq '.result.tools[] | select(.name=="memory_auto_improve")
         | .inputSchema.properties.max_proposals'
 ```
+
+---
+
+## Compact 12-tool MCP profile (`core`)
+
+Clients that load every MCP tool schema into the prompt up front (without
+deferred tool search) can opt into a 12-tool daily coding surface while leaving
+default `/mcp` at all 27 tools:
+
+- **Per client at install time:** `ai-memory install-mcp --client <client> --tool-profile core --apply` (appends `?profile=core` on HTTP URLs, composes after `?flavor=`, and passes `--profile core` on `mcp-bridge` entries; `ai-memory uninstall` removes every combination).
+- **Direct HTTP query marker:** `/mcp?profile=core` (or `/mcp?flavor=gemini&profile=core`).
+- **Stdio bridge:** `ai-memory mcp-bridge --profile core` (alias `--tool-profile core`), which sends `profile=core` upstream and enforces the same allowlist locally.
+- **Server-wide floor:** `ai-memory serve --mcp-tool-profile core`, which restricts stdio and `/mcp` so `?profile=full` cannot widen the server back to 27 tools.
+
+`core` enables `memory_query`, `memory_read_page`, `memory_recent`,
+`memory_write_page`, `memory_patch_page`, `memory_handoff_list`,
+`memory_handoff_accept`, `memory_feedback`, `memory_message_list`,
+`memory_message_pop`, `memory_message_send`, and `memory_message_cancel`.
+Non-core `tools/call` requests
+and unknown or blank `?profile=` values fail closed with JSON-RPC `-32602`
+(`invalid_params`).
 
 ---
 

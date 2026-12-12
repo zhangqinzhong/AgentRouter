@@ -773,12 +773,12 @@ pub async fn run(config: &Config, args: crate::cli::DoctorArgs) -> Result<()> {
     };
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        let json = serde_json::to_string_pretty(&report)?;
+        crate::terminal::write_stdout(format_args!("{json}\n"))?;
     } else {
-        presentation::render(
-            &report,
-            &crate::terminal::Terminal::stdout(&config.runtime_env, &config.i18n),
-        );
+        let mut terminal = crate::terminal::Terminal::stdout(&config.runtime_env);
+        presentation::render(&config.i18n, &report, &mut terminal);
+        terminal.finish()?;
     }
     Ok(())
 }
@@ -1532,10 +1532,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_shared_data_dir_is_reported_with_its_mode() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let parent = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        let parent = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
         let data = parent.path().join("ai-memory");
-        std::fs::create_dir(&data).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&data)
+            .unwrap();
         assert_eq!(shared_data_dir(&data), None, "the install default");
 
         std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o777)).unwrap();

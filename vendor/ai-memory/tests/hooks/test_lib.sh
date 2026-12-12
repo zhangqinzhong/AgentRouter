@@ -23,7 +23,7 @@ export HOME
 CALLER_SPOOL="${AI_MEMORY_DATA_DIR:-${XDG_DATA_HOME:-$ORIG_HOME/.local/share}/ai-memory}/hook-spool"
 unset AI_MEMORY_DATA_DIR XDG_DATA_HOME XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME
 unset AI_MEMORY_RUN_ID AI_MEMORY_MANAGED_WORKSTREAM_ID AI_MEMORY_MANAGED_WORKSTREAM_NAME
-unset AI_MEMORY_AUTO_HANDOFF AI_MEMORY_SESSION_ID AI_MEMORY_CAPTURE_OWNER
+unset AI_MEMORY_AUTO_HANDOFF AI_MEMORY_SESSION_ID AI_MEMORY_CAPTURE_OWNER AI_MEMORY_INTERNAL_PROVIDER
 HTTP_PID=""
 trap '[ -z "$HTTP_PID" ] || { kill "$HTTP_PID" 2>/dev/null || true; wait "$HTTP_PID" 2>/dev/null || true; }; rm -rf "$TMP"; HOME=$ORIG_HOME' EXIT
 
@@ -245,6 +245,43 @@ assert_eq "extract cwd from cursor workspace_roots" "/home/u/cur" \
 PAYLOAD_CURSOR_TOOL='{"session_id":"x","cwd":"","hook_event_name":"postToolUse","workspace_roots":["/home/u/cur"]}'
 assert_eq "extract cwd falls through cursor empty cwd" "/home/u/cur" \
     "$(ai_memory_extract_cwd "$PAYLOAD_CURSOR_TOOL")"
+# Cursor tool events with a non-empty per-command `cwd` alongside
+# `workspace_roots` must prefer `workspace_roots[0]`, falling back to `cwd`
+# only when `workspace_roots` is missing or empty (#2546).
+PAYLOAD_CURSOR_TOOL_CWD='{"session_id":"x","cwd":"/home/u/.config/foo","hook_event_name":"postToolUse","cursor_version":"2026.11.01","workspace_roots":["/checkouts/repo-a"]}'
+assert_eq "extract cwd prefers cursor workspace_roots over tool cwd" "/checkouts/repo-a" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_CURSOR_TOOL_CWD")"
+PAYLOAD_CURSOR_SHELL_CWD='{"session_id":"x","cwd":"/home/u/.config/foo","hook_event_name":"beforeShellExecution","cursor_version":"2026.11.01","workspace_roots":["/checkouts/repo-a"]}'
+assert_eq "extract cwd prefers cursor workspace_roots over shell cwd" "/checkouts/repo-a" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_CURSOR_SHELL_CWD")"
+PAYLOAD_CURSOR_EMPTY_ROOTS_CWD='{"session_id":"x","cwd":"/home/u/.config/foo","hook_event_name":"postToolUse","cursor_version":"2026.11.01","workspace_roots":[]}'
+assert_eq "extract cwd falls back to cwd when cursor workspace_roots is empty" "/home/u/.config/foo" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_CURSOR_EMPTY_ROOTS_CWD")"
+# Codex 0.166+ reports a tool call's `workdir` as `cwd` and runs the hook in
+# the session's directory (openai/codex #57198, #57203). A workdir in no
+# repository and under no marker routes by the hook's own directory; a
+# workdir inside a checkout keeps its cwd. Mirrors codex_session_cwd_for_tool.
+CODEX_SESSION="$TMP/codex/api"
+mkdir -p "$CODEX_SESSION/.git" "$CODEX_SESSION/crates/core" "$TMP/codex/scratch1" \
+    "$TMP/codex/web/.git" "$TMP/codex/notes"
+printf 'project = "notes"\n' > "$TMP/codex/notes/.ai-memory.toml"
+codex_cwd() { (cd "$CODEX_SESSION" && ai_memory_codex_tool_cwd "$1"); }
+assert_eq "codex scratch workdir routes by the session directory" "$CODEX_SESSION" \
+    "$(codex_cwd "$TMP/codex/scratch1")"
+assert_eq "codex removed workdir routes by the session directory" "$CODEX_SESSION" \
+    "$(codex_cwd "$TMP/codex/removed/build")"
+assert_eq "codex workdir inside the session checkout keeps its cwd" "$CODEX_SESSION/crates/core" \
+    "$(codex_cwd "$CODEX_SESSION/crates/core")"
+assert_eq "codex workdir in another checkout keeps its cwd" "$TMP/codex/web" \
+    "$(codex_cwd "$TMP/codex/web")"
+assert_eq "codex workdir under a marker keeps its cwd" "$TMP/codex/notes" \
+    "$(codex_cwd "$TMP/codex/notes")"
+assert_eq "codex session directory reported as-is" "$CODEX_SESSION" \
+    "$(codex_cwd "$CODEX_SESSION")"
+assert_eq "codex empty cwd stays empty" "" "$(codex_cwd "")"
+PAYLOAD_NON_CURSOR_BOTH='{"session_id":"x","cwd":"/home/u/.config/foo","workspace_roots":["/checkouts/repo-a"]}'
+assert_eq "extract cwd keeps cwd for non-cursor payload" "/home/u/.config/foo" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_NON_CURSOR_BOTH")"
 # A large tool result must not make extraction quadratic in the payload
 # size: `${payload#*"key"}` pinned a CPU for minutes at a few hundred KB (#870).
 BIG=$(awk 'BEGIN { for (i = 0; i < 262144; i++) printf "x" }')
@@ -407,6 +444,15 @@ PS_HOME_STATIC=$(grep -Fq '$userHome = if ($env:HOME)' hooks/lib/ai-memory-hook.
     && ! grep -Eq '\$home[[:space:]]*=' hooks/lib/ai-memory-hook.ps1 \
     && printf 'ok' || printf 'missing')
 assert_eq "powershell marker helper avoids read-only HOME" "ok" "$PS_HOME_STATIC"
+
+# #2180: the launcher's automation stamp must reach the server from both
+# bundles, or a Windows automation session's prompts are harvested into the
+# operator's cross-project profile. Static, like the other PowerShell pins.
+PS_SESSION_ORIGIN_STATIC=$(grep -Fq 'session_origin=automation' hooks/_lib.sh \
+    && grep -Fq '$env:AI_MEMORY_SESSION_ORIGIN.Trim() -ceq '\''automation'\''' hooks/lib/ai-memory-hook.ps1 \
+    && grep -Fq 'session_origin=automation' hooks/lib/ai-memory-hook.ps1 \
+    && printf 'ok' || printf 'missing')
+assert_eq "both hook bundles forward an automation session origin" "ok" "$PS_SESSION_ORIGIN_STATIC"
 # The guard's own behaviour is exercised by the Windows-only Rust test
 # (`powershell_server_routed.rs`); this pins that the hook entry point calls
 # it before it builds the query, on every platform the shell suite runs.
@@ -578,6 +624,16 @@ printf '[messaging]\ninbox_notice_on_prompt = true\n' >"$TMP/inbox-scope/inner/.
 assert_eq "inbox-notice-only marker is a settings boundary" \
     "$TMP/inbox-scope/inner/.ai-memory.toml" \
     "$(ai_memory_find_settings_marker "$TMP/inbox-scope/inner")"
+mkdir -p "$TMP/attach-scope/inner"
+printf 'workspace = "acme"\n' >"$TMP/attach-scope/.ai-memory.toml"
+printf '[workstream]\nattach_direct_launches = true\n' >"$TMP/attach-scope/inner/.ai-memory.toml"
+assert_eq "workstream-attach-only marker is a settings boundary" \
+    "$TMP/attach-scope/inner/.ai-memory.toml" \
+    "$(ai_memory_find_settings_marker "$TMP/attach-scope/inner")"
+printf '[retrieval]\ndefault_result_limit = 5\n' >"$TMP/attach-scope/inner/.ai-memory.toml"
+assert_eq "retrieval-only marker is a settings boundary" \
+    "$TMP/attach-scope/inner/.ai-memory.toml" \
+    "$(ai_memory_find_settings_marker "$TMP/attach-scope/inner")"
 assert_eq "capture-only marker: marker_qs forwards the OUTER scope" \
     "&cwd=$(ai_memory_url_encode "$TMP/scope/inner")&workspace=acme&project=infra&project_src=marker&profile_contribute=1&profile_consume=1" \
     "$(ai_memory_marker_qs "$TMP/scope/inner")"
@@ -1130,6 +1186,32 @@ else
     printf '  skip powershell spool behavioral probe (pwsh unavailable)\n'
 fi
 
+# --- Windows wrapper volume-token hand-off (boundary 10m) --------------
+# The wrapper copies the volume's root bearer to a host file so the native
+# host commands can authenticate. scripts/check-native-packaging.sh asserts
+# the POSIX wrapper's copy is mode 600 and never in argv; this asserts the
+# Windows wrapper's copy is owner-only, so a read grant inherited from above
+# the data dir (a sandbox group on %LOCALAPPDATA%) does not reach a bearer
+# that spooled hook entries then carry. Static first — no pwsh needed — then
+# a behavioral probe where pwsh exists.
+PS_WRAPPER="$(dirname "$0")/../../bin/ai-memory.ps1"
+PS_TOKEN_STATIC=$(grep -Fq 'function Set-AiMemoryOwnerOnlyAcl' "$PS_WRAPPER" \
+    && grep -Fq '/inheritance:r /grant:r' "$PS_WRAPPER" \
+    && grep -Fq '$Mode = if ($Directory) { "700" } else { "600" }' "$PS_WRAPPER" \
+    && grep -Fq '[IO.FileShare]::None' "$PS_WRAPPER" \
+    && grep -Fq 'Set-AiMemoryOwnerOnlyAcl -Path $Temporary -Directory $false' "$PS_WRAPPER" \
+    && grep -Fq 'Set-AiMemoryOwnerOnlyAcl -Path $StageDir -Directory $true' "$PS_WRAPPER" \
+    && printf ok || printf bad)
+assert_eq "windows wrapper restricts its token copy to the owner (static)" "ok" "$PS_TOKEN_STATIC"
+
+if command -v pwsh >/dev/null 2>&1; then
+    PS_WRAPPER_OUT=$(pwsh -NoProfile -File "$(dirname "$0")/test_wrapper_token_ps.ps1" "$(host_path "$PS_WRAPPER")" 2>&1) \
+        && PASS=$((PASS + $(printf '%s\n' "$PS_WRAPPER_OUT" | sed -n 's/.*checks=\([0-9]*\).*/\1/p' | head -1))) \
+        || { FAIL=$((FAIL + 1)); printf '  FAIL windows wrapper token behavioral probe\n%s\n' "$PS_WRAPPER_OUT"; }
+else
+    printf '  skip windows wrapper token behavioral probe (pwsh unavailable)\n'
+fi
+
 # --- external capture ownership (AI_MEMORY_CAPTURE_OWNER) -------------
 # A wrapper, extension or managed launcher that already produces this
 # session's capture events announces itself with AI_MEMORY_CAPTURE_OWNER.
@@ -1209,8 +1291,20 @@ assert_eq "owner: still no POST"               "0" "$(owner_posts)"
 assert_eq "owner: the handoff GET offers the baton (claim=0)" "1" \
     "$(awk '/^GET .*\/handoff\?.*claim=0/{n++} END{print n+0}' "$CURL_LOG")"
 
+# A provider-owned SessionStart has no context recipient. Even an offer-only
+# GET would register the temporary project on the server.
+HANDOFF=$(AI_MEMORY_INTERNAL_PROVIDER=cursor ai_memory_get_start_handoff '{}' "http://127.0.0.1:49374/handoff?agent=cursor&cwd=%2Fwork")
+assert_eq "internal provider: no context is delivered" "" "$HANDOFF"
+assert_eq "internal provider: no additional GET" "1" "$(owner_requests)"
+
 # 2b. Claim control: with no owner the same handoff GET claims (no claim=0).
 unset AI_MEMORY_CAPTURE_OWNER
+owner_case internal_provider_only
+printf '%s' '{"e":"provider-only"}' \
+    | AI_MEMORY_INTERNAL_PROVIDER=cursor ai_memory_post_hook "http://127.0.0.1:49374/hook?event=post-tool-use&agent=cursor" >/dev/null 2>&1
+assert_eq "internal provider without owner: post_hook sends nothing" "0" "$(owner_requests)"
+assert_eq "internal provider without owner: post_hook spools nothing" "0" "$(owner_spooled)"
+
 owner_case claim_control
 HANDOFF=$(set +e; ai_memory_get_handoff "http://127.0.0.1:49374/handoff?agent=cursor&cwd=%2Fwork")
 assert_eq "no owner: handoff GET still delivered" "HANDOFF BODY" "$HANDOFF"
@@ -2099,6 +2193,20 @@ run_devin_hook hooks/devin/session-end.sh "$DEVIN_BARE" "   	" set ""
 assert_eq "devin sh whitespace pin clears slot on session-end" "missing" \
     "$([ -e "$DEVIN_SLOT" ] && printf present || printf missing)"
 
+printf '  new-slot \r\n' >"$DEVIN_SLOT"
+printf ' old-slot\r\n' >"$DEVIN_SLOT.retired"
+run_devin_hook hooks/devin/post-tool-use.sh "$DEVIN_BARE"
+assert_eq "devin sh keeps a fallback after a different ID is retired" "yes" \
+    "$(curl_hook_lines | grep -Fq '&session_id=new-slot' && printf yes || printf no)"
+printf '  new-slot \r\n' >"$DEVIN_SLOT.retired"
+run_devin_hook hooks/devin/post-tool-use.sh "$DEVIN_BARE"
+_am_after_retirement=$(ai_memory_read_session_id "$DEVIN_SLOT")
+assert_eq "devin sh replaces a retired fallback" "yes" \
+    "$([ "${_am_after_retirement#devin-}" != "$_am_after_retirement" ] && printf yes || printf no)"
+assert_eq "devin sh atomic fallback leaves no temp file" "none" \
+    "$(find "$(dirname "$DEVIN_SLOT")" -name 'devin-session-id.tmp.*' | head -n 1 | grep -q . && printf leftover || printf none)"
+rm -f "$DEVIN_SLOT.retired"
+
 # 5. Every Devin POSIX script forwards payloads consistently.
 DEVIN_SCRIPT_COUNT=0
 for _am_devin_script in hooks/devin/*.sh; do
@@ -2166,7 +2274,119 @@ if [ -n "$PSH" ]; then
     ps_devin_hook session-end "$PS_NATIVE" "ps-pin-1" set external
     assert_eq "powershell devin pinned native owned end clears slot" "missing" \
         "$([ -e "$PS_DEVIN_SLOT" ] && printf present || printf missing)"
+
+    PS_ORIGIN_LOG="$TMP/ps-session-origin.log"
+    ps_origin_hook() {
+        _po_set="$1"; _po_val="${2-}"
+        rm -f "$PS_ORIGIN_LOG"
+        printf '%s' "$PS_NATIVE" | (
+            unset AI_MEMORY_SESSION_ID AI_MEMORY_CAPTURE_OWNER AI_MEMORY_SESSION_ORIGIN
+            if [ "$_po_set" = "set" ]; then
+                AI_MEMORY_SESSION_ORIGIN="$_po_val"
+                export AI_MEMORY_SESSION_ORIGIN
+            fi
+            HOME="$TMP"
+            USERPROFILE="$TMP"
+            AI_MEMORY_DATA_DIR="$(host_path "$TMP/ps-origin-data")"
+            AI_MEMORY_TEST_LOG="$(host_path "$PS_ORIGIN_LOG")"
+            export HOME USERPROFILE AI_MEMORY_DATA_DIR AI_MEMORY_TEST_LOG
+            "$PSH" -NoProfile -ExecutionPolicy Bypass -Command \
+                ". '$PS_LIB'; function Invoke-WebRequest { param([switch] \$UseBasicParsing, [switch] \$NoProxy, [int] \$TimeoutSec, [int] \$MaximumRedirection, [string] \$Method = 'Get', [string] \$Uri, \$Headers, [string] \$ContentType, \$Body) Add-Content -LiteralPath \$env:AI_MEMORY_TEST_LOG -Value ('{0} {1}' -f \$Method.ToUpperInvariant(), \$Uri); return \$null }; Invoke-AiMemoryHook -Event 'user-prompt' -Agent 'codex'"
+        ) >/dev/null 2>&1 || true
+    }
+    ps_origin_hook set "automation"
+    assert_eq "powershell forwards AI_MEMORY_SESSION_ORIGIN=automation" "yes" \
+        "$(grep 'POST ' "$PS_ORIGIN_LOG" 2>/dev/null | grep -Fq '&session_origin=automation' && printf yes || printf no)"
+    ps_origin_hook set " automation "
+    assert_eq "powershell trims outer whitespace on AI_MEMORY_SESSION_ORIGIN" "yes" \
+        "$(grep 'POST ' "$PS_ORIGIN_LOG" 2>/dev/null | grep -Fq '&session_origin=automation' && printf yes || printf no)"
+    for _po_neg in "Automation" "auto mation" "interactive"; do
+        ps_origin_hook set "$_po_neg"
+        assert_eq "powershell rejects AI_MEMORY_SESSION_ORIGIN=$_po_neg" "no" \
+            "$(grep 'POST ' "$PS_ORIGIN_LOG" 2>/dev/null | grep -Fq 'session_origin=' && printf yes || printf no)"
+    done
+    ps_origin_hook unset
+    assert_eq "powershell omits session_origin when AI_MEMORY_SESSION_ORIGIN is unset" "no" \
+        "$(grep 'POST ' "$PS_ORIGIN_LOG" 2>/dev/null | grep -Fq 'session_origin=' && printf yes || printf no)"
+
+    # Issue #2617: forcing CP850 on [Console]::OutputEncoding before dot-sourcing
+    # hooks/lib/ai-memory-hook.ps1 must still emit valid BOM-less UTF-8 JSON on
+    # stdout with zero 0x1A bytes for non-ASCII arrows/em-dashes/emoji/CJK.
+    PS_CP850_OUT="$TMP/ps-cp850-stdout.bin"
+    PS_CP850_PAYLOAD="{\"session_id\":\"ps-cp850\",\"cwd\":\"$PS_DEVIN_REPO_ESC\"}"
+    PS_CP850_HANDOFF='a → b — decisões 🧠 中文'
+    (
+        HOME="$TMP"
+        USERPROFILE="$TMP"
+        AI_MEMORY_DATA_DIR="$(host_path "$TMP/ps-cp850-data")"
+        AI_MEMORY_TEST_PAYLOAD="$PS_CP850_PAYLOAD"
+        AI_MEMORY_TEST_HANDOFF="$PS_CP850_HANDOFF"
+        export HOME USERPROFILE AI_MEMORY_DATA_DIR AI_MEMORY_TEST_PAYLOAD AI_MEMORY_TEST_HANDOFF
+        "$PSH" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \
+            "try { [System.Text.Encoding]::RegisterProvider([System.Text.CodePagesEncodingProvider]::Instance) } catch { }; [Console]::OutputEncoding = [System.Text.Encoding]::GetEncoding(850); . '$PS_LIB'; function Read-AiMemoryStdin { \$env:AI_MEMORY_TEST_PAYLOAD }; function Invoke-WebRequest { param([switch] \$UseBasicParsing, [switch] \$NoProxy, [int] \$TimeoutSec, [int] \$MaximumRedirection, [string] \$Method = 'Get', [string] \$Uri, \$Headers, [string] \$ContentType, \$Body) if (\$Method -eq 'Post') { return [pscustomobject]@{ StatusCode = 202; Content = '' } }; return [pscustomobject]@{ StatusCode = 200; Content = \$env:AI_MEMORY_TEST_HANDOFF } }; Invoke-AiMemoryHook -Event 'session-start' -Agent 'claude-code' -FetchHandoff -SessionStartEnvelope" \
+            >"$PS_CP850_OUT"
+    )
+    PS_CP850_CHECK=$("$HTTP_PYTHON" - "$(host_path "$PS_CP850_OUT")" "$PS_CP850_HANDOFF" <<'PY'
+import json, sys
+raw = open(sys.argv[1], "rb").read()
+expected = sys.argv[2]
+if raw.startswith(b"\xef\xbb\xbf"):
+    print("has-bom")
+elif b"\x1a" in raw:
+    print("has-0x1a")
+else:
+    data = json.loads(raw.decode("utf-8"))
+    actual = data.get("hookSpecificOutput", {}).get("additionalContext")
+    print("ok" if actual == expected else f"mismatch:{actual!r}")
+PY
+    )
+    assert_eq "powershell CP850 stdout round-trips UTF-8 JSON without BOM or 0x1A" "ok" "$PS_CP850_CHECK"
 fi
+
+# Static UTF-8 stdout & BOM/CRLF contract for PowerShell hook scripts (#2617).
+PS_UTF8_STATIC=$("$HTTP_PYTHON" - <<'PY'
+import glob, sys
+
+lib_bytes = open("hooks/lib/ai-memory-hook.ps1", "rb").read()
+if lib_bytes.startswith(b"\xef\xbb\xbf") or b"\xef\xbb\xbf" in lib_bytes or b"\r" in lib_bytes:
+    print("bad-lib-bytes"); sys.exit(0)
+lib = lib_bytes.decode("utf-8")
+if "try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { }" not in lib:
+    print("missing-output-encoding"); sys.exit(0)
+if "function Write-AiMemoryStdout {" not in lib:
+    print("missing-helper"); sys.exit(0)
+if lib.count('-ContentType "application/json; charset=utf-8"') != 2:
+    print("missing-charset-utf8"); sys.exit(0)
+if lib.count(r"(?m)^[\s\uFEFF]*server\s*=") != 2:
+    print("missing-escaped-bom-regex"); sys.exit(0)
+
+outside = []
+in_helper = False
+for line in lib.splitlines():
+    if line.startswith("function Write-AiMemoryStdout {"):
+        in_helper = True
+        continue
+    if in_helper:
+        if line == "}":
+            in_helper = False
+        continue
+    outside.append(line)
+outside_text = "\n".join(outside)
+if "[Console]::Out.Write" in outside_text:
+    print("raw-console-out-in-lib"); sys.exit(0)
+
+for p in sorted(glob.glob("hooks/**/*.ps1", recursive=True)):
+    p = p.replace("\\", "/")  # glob yields OS separators; normalize for the lib exclusion on Windows
+    b = open(p, "rb").read()
+    if b.startswith(b"\xef\xbb\xbf") or b"\r" in b:
+        print(f"bom-or-crlf:{p}"); sys.exit(0)
+    if p != "hooks/lib/ai-memory-hook.ps1" and b"[Console]::Out.Write" in b:
+        print(f"raw-console-out:{p}"); sys.exit(0)
+
+print("ok")
+PY
+)
+assert_eq "powershell hooks use Write-AiMemoryStdout without raw Console::Out.Write, BOM, or CRLF" "ok" "$PS_UTF8_STATIC"
 
 # --- summary ----------------------------------------------------------
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"

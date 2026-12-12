@@ -46,8 +46,10 @@ on:
 env:
   CARGO_TERM_COLOR: always
   # Pinned harness CLIs: a new release is adopted deliberately, after its
-  # plugin behaviour is re-checked.
-  CLAUDE_CODE_VERSION: "2.1.296"
+  # plugin behaviour is re-checked. 2.1.296 predates the `Interrupt` hook
+  # event (2.1.335), so `claude plugin validate --strict` rejected the
+  # plugin's entry for it as an unknown event.
+  CLAUDE_CODE_VERSION: "2.1.337"
   CODEX_VERSION: "0.162.1"
 
 permissions:
@@ -106,7 +108,7 @@ jobs:
           persist-credentials: false
       # Installs what rust-toolchain.toml names, with the rustup the runner ships.
       - run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --locked --bin ai-memory
@@ -125,7 +127,7 @@ jobs:
         run: |
           npm install --global --no-fund --no-audit \
             "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" "@openai/codex@${CODEX_VERSION}"
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
           enable-cache: false
       - name: Claude Code plugin hooks fire into a scratch server

@@ -357,14 +357,16 @@ fn package_managed_refusal(exe: &Path) -> Option<String> {
         ));
     }
     let path_str = exe.to_string_lossy();
-    for prefix in package_managed_prefixes() {
-        if path_str.starts_with(prefix) {
-            return Some(format!(
-                "refusing to self-upgrade a package-managed install at {}; \
-                 use your package manager (Homebrew, AUR, apt, …) instead",
-                exe.display()
-            ));
-        }
+    if crate::install_layout::is_homebrew_cellar_path(exe)
+        || package_managed_prefixes()
+            .iter()
+            .any(|prefix| path_str.starts_with(prefix))
+    {
+        return Some(format!(
+            "refusing to self-upgrade a package-managed install at {}; \
+             use your package manager (Homebrew, AUR, apt, …) instead",
+            exe.display()
+        ));
     }
     None
 }
@@ -571,7 +573,10 @@ fn extract_release_zip(bytes: &[u8], dest: &Path) -> Result<()> {
             .by_index(i)
             .with_context(|| format!("reading zip entry {i}"))?;
         let Some(enclosed) = file.enclosed_name() else {
-            bail!("release archive contains unsafe path: {}", file.name());
+            bail!(
+                "release archive contains unsafe path: {}",
+                String::from_utf8_lossy(file.name_raw())
+            );
         };
         if file.is_symlink() {
             bail!(
@@ -2078,8 +2083,14 @@ mod tests {
 
     #[test]
     fn homebrew_is_package_managed() {
-        let exe = Path::new("/opt/homebrew/bin/ai-memory");
-        assert!(package_managed_refusal(exe).is_some());
+        for exe in [
+            "/opt/homebrew/bin/ai-memory",
+            "/opt/homebrew/Cellar/ai-memory/3.6.6/libexec/ai-memory",
+            "/usr/local/Cellar/ai-memory/3.6.6/libexec/ai-memory",
+            "/srv/custom-homebrew/Cellar/ai-memory/3.6.6/libexec/ai-memory",
+        ] {
+            assert!(package_managed_refusal(Path::new(exe)).is_some(), "{exe}");
+        }
     }
 
     #[test]

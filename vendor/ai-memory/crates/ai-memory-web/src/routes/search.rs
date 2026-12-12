@@ -89,6 +89,7 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
 pub(crate) async fn handler(
     axum::Extension(i18n): axum::Extension<ai_memory_core::i18n::Localizer>,
     State(state): State<Arc<WebState>>,
+    level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
     actor: Option<axum::Extension<ai_memory_core::ActorContext>>,
     Query(params): Query<SearchParams>,
@@ -98,7 +99,7 @@ pub(crate) async fn handler(
         .explain
         .as_deref()
         .is_some_and(|v| matches!(v, "1" | "true" | "on" | "yes"));
-    let viewer = viewer.map(|axum::Extension(viewer)| viewer.user());
+    let viewer = super::caller_from_auth(level, viewer);
     let mut scope = match non_empty(params.scope.as_deref()) {
         Some(value) => match value.split_once('/') {
             Some((workspace, project)) if !workspace.is_empty() && !project.is_empty() => {
@@ -183,10 +184,11 @@ pub(crate) async fn handler(
             if query.is_empty() {
                 let recent = match state
                     .reader
-                    .recent_pages_for_project(
+                    .recent_pages_for_project_filtered(
                         resolved.workspace_id,
                         resolved.project_id,
                         RECENT_LIMIT,
+                        filter,
                     )
                     .await
                 {
@@ -292,7 +294,11 @@ pub(crate) async fn handler(
             }
         }
         None => {
-            let recent = match state.reader.recent_pages_global(RECENT_LIMIT, viewer).await {
+            let recent = match state
+                .reader
+                .recent_pages_global_filtered(RECENT_LIMIT, viewer, filter)
+                .await
+            {
                 Ok(recent) => recent,
                 Err(error) => return internal(error),
             };
@@ -314,23 +320,18 @@ pub(crate) async fn handler(
     let (workspace, project) = scope.unwrap_or_default();
     // Only readable projects, like the home page's cards, so the selector
     // never names a repository the viewer cannot open.
-    let summaries = match state.reader.list_projects_with_stats(viewer).await {
-        Ok(summaries) => summaries,
+    let scopes = match state.reader.list_readable_project_names(viewer).await {
+        Ok(scopes) => scopes,
         Err(error) => return internal(error),
     };
-    // The reader returns projects newest first, which interleaves
-    // workspaces; group and order by name instead.
     let mut by_workspace: BTreeMap<String, Vec<ScopeOption>> = BTreeMap::new();
-    for s in summaries {
+    for (workspace_name, project_name) in scopes {
         let option = ScopeOption {
-            value: format!("{}/{}", s.workspace_name, s.project_name),
-            selected: s.workspace_name == workspace && s.project_name == project,
-            label: s.project_name,
+            value: format!("{workspace_name}/{project_name}"),
+            selected: workspace_name == workspace && project_name == project,
+            label: project_name,
         };
-        by_workspace
-            .entry(s.workspace_name)
-            .or_default()
-            .push(option);
+        by_workspace.entry(workspace_name).or_default().push(option);
     }
     let scope_groups: Vec<ScopeGroup> = by_workspace
         .into_iter()

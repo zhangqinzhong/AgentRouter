@@ -14,6 +14,55 @@ const TEXT: &str = "café\u{1b}[31mforged\r";
 const SAFE: &str = "café?[31mforged?";
 const ID: &str = "11111111-2222-4333-8444-555555555555";
 
+#[test]
+fn assistant_capture_help_and_rejection_include_antigravity_and_pi() {
+    let temp = tempfile::tempdir().unwrap();
+    for language in ["en", "pt-BR"] {
+        let installer = || {
+            let mut command = super::e2e_support::hermetic(BIN);
+            command
+                .current_dir(temp.path())
+                .arg("--data-dir")
+                .arg(temp.path())
+                .args(["--language", language, "install-hooks"]);
+            command
+        };
+        let help = installer().arg("--help").output().unwrap();
+        assert!(help.status.success(), "{help:?}");
+        let stdout = String::from_utf8_lossy(&help.stdout);
+        let section = stdout
+            .lines()
+            .skip_while(|line| line.trim() != "--capture-assistant")
+            .skip(1)
+            .take_while(|line| !line.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            section.contains("Antigravity CLI")
+                && section.split_whitespace().any(|word| word == "Pi"),
+            "{language}: --capture-assistant help missing Antigravity CLI or Pi: {section}"
+        );
+
+        let failed = installer()
+            .env("AI_MEMORY_HOOK_PLATFORM", "posix")
+            .args(["--agent", "antigravity", "--capture-assistant"])
+            .output()
+            .unwrap();
+        assert!(!failed.status.success(), "{failed:?}");
+        let stderr = String::from_utf8_lossy(&failed.stderr);
+        assert!(
+            stderr.contains("antigravity-cli")
+                && stderr
+                    .lines()
+                    .filter(
+                        |line| line.contains("--capture-assistant") && line.contains("opencode2")
+                    )
+                    .any(|line| line.split_whitespace().any(|word| word == "pi")),
+            "{language}: rejection missing antigravity-cli or pi: {stderr}"
+        );
+    }
+}
+
 struct Fixture {
     url: String,
     task: tokio::task::JoinHandle<()>,
@@ -138,6 +187,9 @@ fn assert_human(output: &Output, success: bool, replacements: usize) {
 #[case::delete_page(
     &["delete-page", "--workspace", "ws", "--project", "proj", "--path", "notes/a.md"],
     "/admin/delete-page", json!({"path": TEXT, "deleted": true}), 1)]
+#[case::delete_page_dry_run(
+    &["delete-page", "--dry-run", "--workspace", TEXT, "--project", TEXT, "--path", "notes/café\u{1b}[31mforged\r.md"],
+    "/admin/delete-page", json!({}), 3)]
 #[case::write_page(
     &["write-page", "--workspace", "ws", "--project", "proj", "--path", "notes/a.md", "--body", "body"],
     "/admin/write-page", json!({"page_id": "page", "path": TEXT, "manifest_warning": TEXT}), 2)]
@@ -569,6 +621,102 @@ async fn doctor_identity() {
         true,
         6,
     );
+}
+
+#[rstest::rstest]
+#[case::status(&["status"])]
+#[case::status_json(&["status", "--json"])]
+#[case::doctor(&["doctor"])]
+#[case::doctor_json(&["doctor", "--json"])]
+#[tokio::test]
+async fn diagnostic_reports_accept_a_closed_stdout(#[case] args: &[&str]) {
+    let fixture = Fixture::json(
+        "/admin/status",
+        json!({"version": "fixture", "data_dir": "/data", "db_path": "/data/memory.sqlite",
+            "bind": "127.0.0.1:0", "counts": {"pages_latest": 0, "pages_all": 0,
+                "sessions": 0, "observations": 0}}),
+    )
+    .await;
+    let output = run_with_closed_stdout(&fixture.url, args).await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+#[rstest::rstest]
+#[case::read_page(
+    "/admin/read-page",
+    json!({"path": "notes/a.md", "title": "A", "body": "line\n", "frontmatter": {}}),
+    &["read-page", "--workspace", "w", "--project", "p", "--path", "notes/a.md"],
+)]
+#[case::read_page_json(
+    "/admin/read-page",
+    json!({"path": "notes/a.md", "title": "A", "body": "line\n", "frontmatter": {}}),
+    &["read-page", "--workspace", "w", "--project", "p", "--path", "notes/a.md", "--json"],
+)]
+#[case::search(
+    "/admin/search",
+    json!([{"path": "notes/a.md", "title": "A", "snippet": "line", "rank": 1.0}]),
+    &["search", "--global", "line"],
+)]
+#[case::search_json(
+    "/admin/search",
+    json!([{"path": "notes/a.md", "title": "A", "snippet": "line", "rank": 1.0}]),
+    &["search", "--global", "--json", "line"],
+)]
+#[case::recent(
+    "/admin/recent",
+    json!([{"path": "notes/a.md", "title": "A", "snippet": "line",
+        "updated_at": "2026-10-17T15:10:00Z"}]),
+    &["recent", "--global"],
+)]
+#[case::recent_json(
+    "/admin/recent",
+    json!([{"path": "notes/a.md", "title": "A", "snippet": "line",
+        "updated_at": "2026-10-17T15:10:00Z"}]),
+    &["recent", "--global", "--json"],
+)]
+#[case::list_projects(
+    "/api/v1/projects",
+    json!([{"workspace_name": "w", "project_name": "p", "page_count": 1,
+        "last_updated": null}]),
+    &["list-projects"],
+)]
+#[case::list_projects_json(
+    "/api/v1/projects",
+    json!([{"workspace_name": "w", "project_name": "p", "page_count": 1,
+        "last_updated": null}]),
+    &["list-projects", "--json"],
+)]
+#[tokio::test]
+async fn page_readers_accept_a_closed_stdout(
+    #[case] path: &str,
+    #[case] body: Value,
+    #[case] args: &[&str],
+) {
+    let fixture = Fixture::json(path, body).await;
+    let output = run_with_closed_stdout(&fixture.url, args).await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+async fn run_with_closed_stdout(url: &str, args: &[&str]) -> Output {
+    let root = tempfile::tempdir().unwrap();
+    // Close the reader before spawning the CLI so the first write fails every time.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        command(root.path(), url, args)
+            .env("RUST_LOG", "off")
+            .stdout(std::process::Stdio::from(writer))
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+            .wait_with_output(),
+    )
+    .await
+    .expect("CLI exceeded the fixture deadline")
+    .unwrap()
 }
 
 #[tokio::test]

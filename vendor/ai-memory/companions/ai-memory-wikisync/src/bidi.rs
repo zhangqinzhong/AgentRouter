@@ -131,17 +131,25 @@ pub fn decide(
         },
         ServerSide::Rendered(server, page_id) => {
             let server_hash = state::sha256_hex(server);
-            let server_is_base = base.is_some_and(|base| base.hash == server_hash);
-            // A server-only metadata edit can leave the exported bytes
-            // identical. A delete still affects that newer version.
-            let server_version_changed = base
+            let same_version = base
                 .and_then(|base| base.page_id.as_deref())
                 .zip(page_id)
-                .is_some_and(|(old, current)| old != current);
+                .map(|(old, current)| old == current);
+            let server_is_base = base.is_some_and(|base| {
+                if base.pending_readback {
+                    // The submitted hash may differ from the canonical
+                    // bytes. Only a matching version proves no server edit.
+                    same_version == Some(true)
+                } else {
+                    base.hash == server_hash
+                }
+            });
             match disk_hash {
                 None if base.is_none() => Action::Export { create: true },
                 None if !policy.propagate_deletes => Action::DeletedInRepo,
-                None if server_is_base && !server_version_changed => Action::DeleteOnServer,
+                // A metadata edit can leave the exported bytes identical.
+                // A delete still affects that newer version.
+                None if server_is_base && same_version != Some(false) => Action::DeleteOnServer,
                 None => match prefer {
                     Some(Prefer::Repo) => Action::DeleteOnServer,
                     Some(Prefer::Server) => Action::Export { create: true },
@@ -384,9 +392,7 @@ pub async fn run(args: &SyncArgs, mode: SyncMode) -> Result<Outcome> {
     Ok(outcome)
 }
 
-/// Refuse to write through a server that would ignore the preconditions:
-/// one without `expected_page_id` in its tool schema, or whose `/api/v1`
-/// pages carry no version id to send.
+/// Check each precondition and tool needed by the planned server mutations.
 async fn ensure_conditional_writes(mcp: &McpClient, plan: &Plan) -> Result<()> {
     let missing_id = plan
         .imports
@@ -399,7 +405,17 @@ async fn ensure_conditional_writes(mcp: &McpClient, plan: &Plan) -> Result<()> {
     if missing_id {
         bail!("{}; nothing was written", mcp::server_too_old());
     }
-    if let Err(error) = mcp.ensure_conditional_writes().await {
+    let mut required = Vec::new();
+    if plan.imports.iter().any(|import| import.create) {
+        required.push(("memory_write_page", "create_only"));
+    }
+    if plan.imports.iter().any(|import| !import.create) {
+        required.push(("memory_write_page", "expected_page_id"));
+    }
+    if !plan.server_deletes.is_empty() {
+        required.push(("memory_delete_page", "expected_page_id"));
+    }
+    if let Err(error) = mcp.ensure_conditional_tools(&required).await {
         bail!("{error:#}; nothing was written");
     }
     Ok(())
@@ -509,6 +525,7 @@ async fn build_plan(
                             hash: state::sha256_hex(bytes.as_bytes()),
                             etag,
                             page_id: current.and_then(|page| page.id),
+                            pending_readback: false,
                         },
                     );
                 }
@@ -764,26 +781,48 @@ async fn apply_plan(
         project: &args.project,
     };
     for import in &plan.imports {
-        match import_one(api, mcp, &scope, dest_root, import).await {
-            Ok((entry, Rewrite::Skipped)) => {
-                // The server holds the import and `entry` records it, so the
-                // next run sees only the newer local edit and imports it.
-                new_state.pages.insert(import.path.clone(), entry);
-                report_local_change(&import.path);
-                applied.raced.push(import.path.clone());
-            }
-            Ok((entry, rewrite)) => {
-                applied.wrote_files |= rewrite == Rewrite::Wrote;
-                new_state.pages.insert(import.path.clone(), entry);
-            }
+        let written = match write_import(mcp, &scope, import).await {
+            Ok(written) => written,
             Err(error) if error.is::<PreconditionFailed>() => {
                 report_race(&import.path, &error);
                 applied.raced.push(import.path.clone());
+                continue;
             }
             Err(error) => {
                 state::save(dest_root, &new_state)?;
                 return Err(error.context(format!(
                     "import of {} failed; the pages synced before it are recorded",
+                    import.path
+                )));
+            }
+        };
+        // Record the import before the fallible readback so a retry knows
+        // what the server accepted, even if it rendered different bytes.
+        let entry = new_state
+            .pages
+            .entry(import.path.clone())
+            .insert_entry(PageState {
+                hash: state::sha256_hex(&import.disk),
+                etag: None,
+                page_id: written,
+                pending_readback: true,
+            })
+            .into_mut();
+        match read_back_import(api, &scope, dest_root, import, entry).await {
+            Ok(Rewrite::Skipped) => {
+                // The recorded server version lets the next run pick up the
+                // newer local edit.
+                report_local_change(&import.path);
+                applied.raced.push(import.path.clone());
+            }
+            Ok(rewrite) => {
+                applied.wrote_files |= rewrite == Rewrite::Wrote;
+            }
+            Err(error) => {
+                state::save(dest_root, &new_state)?;
+                return Err(error.context(format!(
+                    "could not reconcile {} after import; the server accepted the write and the \
+                     import is recorded for the next sync",
                     import.path
                 )));
             }
@@ -817,6 +856,7 @@ async fn apply_plan(
                 hash: state::sha256_hex(export.bytes.as_bytes()),
                 etag: export.etag.clone(),
                 page_id: export.page_id.clone(),
+                pending_readback: false,
             },
         );
     }
@@ -958,29 +998,35 @@ enum Rewrite {
     Skipped,
 }
 
-/// Write, then read back. Returns the new state entry and whether the file
-/// was rewritten to what the server stored.
-async fn import_one(
-    api: &ApiClient,
+async fn write_import(
     mcp: &McpClient,
     scope: &Scope<'_>,
-    dest_root: &Path,
     import: &Import,
-) -> Result<(PageState, Rewrite)> {
+) -> Result<Option<String>> {
     let precondition = match (&import.expected_page_id, import.create) {
         (_, true) => Precondition::Absent,
         (Some(expected), false) => Precondition::Latest(expected),
         (None, false) => bail!(mcp::server_too_old()),
     };
-    let written = mcp
-        .write_page(
-            scope,
-            &import.path,
-            &import.meta,
-            &import.body,
-            precondition,
-        )
-        .await?;
+    mcp.write_page(
+        scope,
+        &import.path,
+        &import.meta,
+        &import.body,
+        precondition,
+    )
+    .await
+}
+
+/// Record the canonical server version and report whether the repository
+/// file was rewritten.
+async fn read_back_import(
+    api: &ApiClient,
+    scope: &Scope<'_>,
+    dest_root: &Path,
+    import: &Import,
+    entry: &mut PageState,
+) -> Result<Rewrite> {
     let read = api
         .read_page(scope.workspace, scope.project, &import.path, None)
         .await?;
@@ -990,18 +1036,11 @@ async fn import_one(
             import.path
         )
     })?;
-    if written.is_some() && page.id != written {
+    if entry.page_id.is_some() && page.id != entry.page_id {
         // Another write landed between ours and this read. Record the file
         // as what this run wrote, so the next run exports the newer version
         // instead of mistaking it for this import's rendering.
-        return Ok((
-            PageState {
-                hash: state::sha256_hex(&import.disk),
-                etag: None,
-                page_id: written,
-            },
-            Rewrite::None,
-        ));
+        return Ok(Rewrite::None);
     }
     let rendered = sync::render_page(&page)?;
     let rewrite = if rendered.as_bytes() == import.disk.as_slice() {
@@ -1009,21 +1048,20 @@ async fn import_one(
     } else if write_if_unchanged(
         dest_root,
         &import.path,
-        Some(&state::sha256_hex(&import.disk)),
+        Some(&entry.hash),
         rendered.as_bytes(),
     )? {
         Rewrite::Wrote
     } else {
         Rewrite::Skipped
     };
-    Ok((
-        PageState {
-            hash: state::sha256_hex(rendered.as_bytes()),
-            etag: read.etag,
-            page_id: page.id.or(written),
-        },
-        rewrite,
-    ))
+    *entry = PageState {
+        hash: state::sha256_hex(rendered.as_bytes()),
+        etag: read.etag,
+        page_id: page.id,
+        pending_readback: false,
+    };
+    Ok(rewrite)
 }
 
 fn print_git_rm_hint(args: &RunArgs, deleted: &[String]) {
@@ -1118,6 +1156,7 @@ mod tests {
             hash: state::sha256_hex(bytes),
             etag: Some("\"e\"".to_string()),
             page_id: Some("v1".to_string()),
+            pending_readback: false,
         }
     }
 
@@ -1275,6 +1314,29 @@ mod tests {
             decide(Some(repo), None, ServerSide::Absent, none),
             Action::Import { create: true }
         );
+    }
+
+    #[test]
+    fn a_pending_import_requires_both_version_ids_to_accept_a_new_repo_edit() {
+        let submitted = b"submitted file";
+        let disk = b"new repo edit";
+        for (written, current) in [(None, None), (Some("v1"), None), (None, Some("v1"))] {
+            let baseline = PageState {
+                etag: None,
+                page_id: written.map(str::to_owned),
+                pending_readback: true,
+                ..base(submitted)
+            };
+            assert_eq!(
+                decide(
+                    Some(disk),
+                    Some(&baseline),
+                    ServerSide::Rendered(submitted, current),
+                    Policy::default(),
+                ),
+                Action::Conflict
+            );
+        }
     }
 
     #[test]

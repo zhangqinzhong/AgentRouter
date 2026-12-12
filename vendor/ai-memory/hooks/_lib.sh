@@ -151,13 +151,13 @@ ai_memory_profile_flag() {
 ai_memory_marker_declares_settings() {
     file="$1"
     [ -f "$file" ] || return 1
-    for key in workspace project project_strategy drop_subagent_captures identity identity_style; do
+    for key in workspace project project_strategy drop_subagent_captures identity identity_style select; do
         [ -n "$(ai_memory_parse_toml_key "$file" "$key")" ] && return 0
     done
     ai_memory_strip_utf8_bom <"$file" \
         | LC_ALL=C grep -Eq '^[[:space:]]*aliases[[:space:]]*=' && return 0
     ai_memory_marker_declares_server "$file" && return 0
-    for key in default_global inject_on_session_start inject_on_subagent_start max_chars contribute consume deliver_on_session_start inbox_notice_on_prompt; do
+    for key in default_global inject_on_session_start inject_on_subagent_start max_chars contribute consume deliver_on_session_start inbox_notice_on_prompt default_result_limit min_relevance attach_direct_launches lease_idle_secs; do
         [ -n "$(ai_memory_parse_toml_flag "$file" "$key")" ] && return 0
     done
     return 1
@@ -289,6 +289,22 @@ ai_memory_after_key() {
 
 ai_memory_extract_cwd() {
     payload="${1:-$(cat)}"
+    # Cursor stamps `cursor_version` on every hook payload (including when
+    # running `~/.claude/settings.json` hooks). Its tool events send a
+    # per-command `cwd` alongside `workspace_roots`, so prefer
+    # `workspace_roots[0]` over `cwd` for Cursor payloads and fall back to
+    # `cwd` only when `workspace_roots` is missing or empty (#2546).
+    if ai_memory_payload_has_top_level_key "$payload" "cursor_version"; then
+        if rest=$(printf '%s' "$payload" | ai_memory_after_key workspace_roots); then
+            raw=$(printf '%s' "$rest" \
+                | sed -n -E 's/^[[:space:]]*:[[:space:]]*\[[[:space:]]*"([^"]*)".*/\1/p' \
+                | head -n 1)
+            if [ -n "$raw" ]; then
+                ai_memory_json_unescape_path "$raw"
+                return 0
+            fi
+        fi
+    fi
     if rest=$(printf '%s' "$payload" | ai_memory_after_key cwd); then
         raw=$(printf '%s' "$rest" \
             | sed -n -E 's/^[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' \
@@ -299,9 +315,8 @@ ai_memory_extract_cwd() {
         fi
     fi
     # Antigravity CLI sends `workspacePaths`, Cursor `workspace_roots`.
-    # Cursor never sends a usable `cwd`: `sessionStart` / `sessionEnd` omit it
-    # and its tool events send `cwd: ""`, so an empty match above must fall
-    # through to here rather than returning the empty string.
+    # Older Cursor payloads omit `cwd` on `sessionStart` / `sessionEnd` and
+    # send `cwd: ""` on tool events, so an empty match above falls through.
     for key in workspacePaths workspace_roots; do
         rest=$(printf '%s' "$payload" | ai_memory_after_key "$key") || continue
         raw=$(printf '%s' "$rest" \
@@ -312,6 +327,41 @@ ai_memory_extract_cwd() {
             return 0
         fi
     done
+}
+
+# The cwd a Codex tool event routes by. Codex 0.166+ reports a tool call's
+# working directory (the command's `workdir`) as the hook input's `cwd` and
+# runs the hook in the session's directory (openai/codex #57198, #57203). A
+# reported cwd ("$1") in no repository and under no marker is not a project,
+# so the event routes by the hook's own directory instead; a workdir inside a
+# checkout keeps its cwd. Mirrors `codex_session_cwd_for_tool` in hook.rs.
+ai_memory_codex_tool_cwd() {
+    _amct_cwd="$1"
+    _amct_here="${PWD:-}"
+    if [ -z "$_amct_cwd" ] || [ -z "$_amct_here" ] || [ "$_amct_cwd" = "$_amct_here" ]; then
+        printf '%s' "$_amct_cwd"
+        return 0
+    fi
+    # The nearest existing directory: a removed workdir still says where it was.
+    _amct_dir="$_amct_cwd"
+    while [ ! -d "$_amct_dir" ] && [ "$_amct_dir" != "/" ] && [ -n "$_amct_dir" ]; do
+        _amct_dir=$(dirname "$_amct_dir")
+    done
+    _amct_probe="$_amct_dir"
+    while [ -n "$_amct_probe" ] && [ "$_amct_probe" != "/" ]; do
+        if [ -e "$_amct_probe/.git" ]; then
+            printf '%s' "$_amct_cwd"
+            return 0
+        fi
+        _amct_parent=$(dirname "$_amct_probe")
+        [ "$_amct_parent" = "$_amct_probe" ] && break
+        _amct_probe="$_amct_parent"
+    done
+    if [ -n "$(ai_memory_find_marker "$_amct_dir")" ]; then
+        printf '%s' "$_amct_cwd"
+        return 0
+    fi
+    printf '%s' "$_amct_here"
 }
 
 # True when the payload carries a non-whitespace string at the top level
@@ -1030,6 +1080,13 @@ ai_memory_has_session_id_pin() {
     [ -n "$(printf '%s' "${AI_MEMORY_SESSION_ID:-}" | tr -d '[:space:]')" ]
 }
 
+ai_memory_read_session_id() {
+    [ -f "$1" ] || return 0
+    _amsid_line=""
+    IFS= read -r _amsid_line <"$1" 2>/dev/null || true
+    printf '%s\n' "$_amsid_line" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+}
+
 ai_memory_session_id_qs() {
     agent="$1"; event="$2"; payload="${3:-}"
     if [ -n "$payload" ] && ai_memory_payload_has_session_id "$payload"; then
@@ -1041,15 +1098,22 @@ ai_memory_session_id_qs() {
     fi
     file=$(ai_memory_session_id_file "$agent")
     sid=""
-    if [ "$event" != "session-start" ] && [ -f "$file" ]; then
-        sid=$(sed -n '1p' "$file" 2>/dev/null)
-        [ -n "$(printf '%s' "$sid" | tr -d '[:space:]')" ] || sid=""
+    if [ "$event" != "session-start" ]; then
+        sid=$(ai_memory_read_session_id "$file")
+        if [ -n "$sid" ] && [ "$(ai_memory_read_session_id "$file.retired")" = "$sid" ]; then
+            sid=""
+        fi
     fi
     if [ -z "$sid" ]; then
         sid=$(ai_memory_new_session_id "$agent")
         dir=$(dirname "$file")
         mkdir -p "$dir" 2>/dev/null || true
-        printf '%s\n' "$sid" > "$file" 2>/dev/null || true
+        _am_tmp="$file.tmp.$$.$(ai_memory_ingest_key)"
+        if printf '%s\n' "$sid" > "$_am_tmp" 2>/dev/null; then
+            mv -f "$_am_tmp" "$file" 2>/dev/null || rm -f "$_am_tmp" 2>/dev/null || true
+        else
+            rm -f "$_am_tmp" 2>/dev/null || true
+        fi
     fi
     printf '&session_id=%s' "$(ai_memory_url_encode "$sid")"
 }
@@ -1112,7 +1176,7 @@ ai_memory_post_hook() {
     # drain hang off the result below, so this one check suppresses all three.
     # Delivery is untouched: an explicit ai_memory_drain_spool still ships the
     # backlog. Stdin is drained so the caller's pipe does not take an EPIPE.
-    if ai_memory_capture_owned_externally; then
+    if [ "${AI_MEMORY_INTERNAL_PROVIDER:-}" = cursor ] || ai_memory_capture_owned_externally; then
         cat >/dev/null 2>&1 || true
         return 0
     fi
@@ -1168,6 +1232,8 @@ ai_memory_post_hook() {
 # consume another repository's handoff. Fetch nothing then; the handoff stays
 # open for memory_handoff_accept (parity with the native hook).
 ai_memory_get_handoff() {
+    # Even an offer-only lookup can register the provider's temporary project.
+    [ "${AI_MEMORY_INTERNAL_PROVIDER:-}" = cursor ] && return 0
     case "$1" in
         *"$AI_MEMORY_SERVER_ROUTED_QS"*|*'ai_memory_invalid_home_routes=1'*) return 0 ;;
         *'&cwd='*) ;;

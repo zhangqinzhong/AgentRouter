@@ -49,7 +49,7 @@ use crate::cli::{
 };
 use crate::config::Config;
 use crate::http_client::{ServerEndpoint, ServerProbe, probe_server};
-use crate::install_layout::scoop_current_links;
+use crate::install_layout::{homebrew_links, is_homebrew_cellar_path, scoop_current_links};
 
 /// How long `setup` waits for a service it just started to answer.
 const SERVICE_READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -505,32 +505,8 @@ fn service_exe(invoked: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> PathBu
 fn is_versioned_package_path(path: &Path) -> bool {
     let parts: Vec<_> = path.components().map(|part| part.as_os_str()).collect();
     parts.windows(2).any(|pair| pair == ["nix", "store"])
-        || cellar_index(&parts).is_some()
+        || is_homebrew_cellar_path(path)
         || !scoop_current_links(path).is_empty()
-}
-
-/// The index of a `Cellar` component followed by `<formula>/<version>/...`.
-fn cellar_index(parts: &[&std::ffi::OsStr]) -> Option<usize> {
-    parts
-        .iter()
-        .position(|part| *part == "Cellar")
-        .filter(|index| parts.len() > index + 3)
-}
-
-/// Homebrew's version-independent links to a `<prefix>/Cellar/<formula>/
-/// <version>/<rest>` file: `<prefix>/opt/<formula>/<rest>` (what Homebrew's
-/// own services use) and `<prefix>/<rest>`.
-fn homebrew_links(resolved: &Path) -> Vec<PathBuf> {
-    let parts: Vec<_> = resolved.components().map(|part| part.as_os_str()).collect();
-    let Some(index) = cellar_index(&parts) else {
-        return Vec::new();
-    };
-    let prefix: PathBuf = parts[..index].iter().collect();
-    let rest: PathBuf = parts[index + 3..].iter().collect();
-    vec![
-        prefix.join("opt").join(parts[index + 1]).join(&rest),
-        prefix.join(rest),
-    ]
 }
 
 /// Decide the service step. An ai-memory server answering with no unit of ours
@@ -1171,6 +1147,7 @@ fn wire_mcp_and_hooks(
                 config_file: None,
                 session_aware: false,
                 flavor: None,
+                tool_profile: None,
                 token_env_var: false,
                 stdio_bridge: false,
                 bridge_data_dir: None,
@@ -1246,45 +1223,10 @@ async fn probe_setup_server(endpoint: &ServerEndpoint) -> SetupProbe {
         Ok(response) => response,
         Err(error) => return SetupProbe::Unreachable(error.to_string()),
     };
-    match validate_healthz(response).await {
-        Ok(()) => SetupProbe::Healthy,
-        Err(reason) => SetupProbe::Unexpected(reason),
-    }
-}
-
-async fn validate_healthz(mut response: reqwest::Response) -> Result<(), String> {
-    if response.status().is_redirection() {
-        return Err(format!(
-            "HTTP {} redirect, which ai-memory does not follow",
-            response.status()
-        ));
-    }
-    if !response.status().is_success() {
-        return Err(format!("HTTP {}", response.status()));
-    }
-    if !response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
-    {
-        return Err("expected Content-Type application/json".to_owned());
-    }
-    // A foreign listener can return a whole page (or a stream). Bound its
-    // body and never echo it into the terminal.
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
-        if body.len().saturating_add(chunk.len()) > 1024 {
-            return Err("health response exceeds 1024 bytes".to_owned());
-        }
-        body.extend_from_slice(&chunk);
-    }
-    if serde_json::from_slice::<serde_json::Value>(&body).is_ok_and(|value| value["status"] == "ok")
-    {
-        Ok(())
-    } else {
-        Err("expected JSON with status \"ok\"".to_owned())
+    match crate::http_client::validate_healthz(response).await {
+        crate::http_client::HealthzValidation::Healthy => SetupProbe::Healthy,
+        crate::http_client::HealthzValidation::Unexpected(reason) => SetupProbe::Unexpected(reason),
+        crate::http_client::HealthzValidation::Transport(error) => SetupProbe::Unreachable(error),
     }
 }
 
@@ -1293,7 +1235,6 @@ async fn validate_healthz(mut response: reqwest::Response) -> Result<(), String>
 /// than in the agent's first session.
 async fn memory_status(config: &Config) -> Result<()> {
     let i18n = &config.i18n;
-    use rmcp::ServiceExt as _;
     use rmcp::model::CallToolRequestParams;
 
     let url = install_mcp::mcp_server_url_from_base(&config.server_url);
@@ -1303,10 +1244,12 @@ async fn memory_status(config: &Config) -> Result<()> {
         config.auth.bearer_token.as_deref(),
         None,
     )?;
-    let client = ()
-        .serve(transport)
-        .await
-        .with_context(|| format!("connecting to {}", crate::http_client::display_url(&url)))?;
+    let client = super::mcp_bridge::connect_upstream_mcp(
+        transport,
+        || format!("connecting to {}", crate::http_client::display_url(&url)),
+        None,
+    )
+    .await?;
     let result = client
         .peer()
         .call_tool(CallToolRequestParams::new("memory_status"))

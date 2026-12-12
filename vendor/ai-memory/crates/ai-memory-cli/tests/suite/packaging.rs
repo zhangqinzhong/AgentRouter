@@ -30,6 +30,37 @@ fn read_repo(path: &str) -> String {
         .replace("\r\n", "\n")
 }
 
+#[test]
+fn setup_agent_rejects_a_bundle_without_hook_scripts() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("bundle");
+    let agent_source = source.join("claude-code");
+    std::fs::create_dir_all(&agent_source).unwrap();
+    std::fs::write(agent_source.join("README.md"), "No hook scripts here.").unwrap();
+
+    for (language, message) in [
+        ("en", "No hook scripts found in"),
+        ("pt-BR", "Nenhum script de hook encontrado em"),
+    ] {
+        let destination = temp.path().join(language);
+        let output = super::e2e_support::hermetic(env!("CARGO_BIN_EXE_ai-memory"))
+            .arg("--data-dir")
+            .arg(temp.path().join("data"))
+            .args(["--language", language, "setup-agent", "--source"])
+            .arg(&source)
+            .arg("--to")
+            .arg(&destination)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(message), "{stderr}");
+        assert!(stderr.contains("claude-code"), "{stderr}");
+        assert!(!destination.exists());
+    }
+}
+
 // Unix-only alongside run_wrapper_on_fake_macos below — these helpers'
 // former Git Bash arms existed to run the wrapper test on Windows, which
 // the fake-uname executable-bit limitation rules out anyway.
@@ -669,6 +700,13 @@ fn powershell_wrapper_forwards_every_supported_provider_api_key() {
         "KIMI_CODE_HOME",
         "KIRO_HOME",
         "HERMES_HOME",
+        "HERMES_DATA_DIR_SUFFIX",
+        "PRIME_AGENT_CODING_AGENT_DIR",
+        "CLINE_MCP_SETTINGS_PATH",
+        "OMP_PROFILE",
+        "PI_PROFILE",
+        "PI_CODING_AGENT_DIR",
+        "PI_CONFIG_DIR",
     ] {
         assert!(
             allowlist
@@ -678,6 +716,676 @@ fn powershell_wrapper_forwards_every_supported_provider_api_key() {
             "PowerShell wrapper must list {key} in the helper env allowlist"
         );
     }
+}
+
+#[test]
+fn docker_wrappers_share_the_same_agent_relocation_allowlist() {
+    let expected_path_relocation_vars = [
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "COPILOT_HOME",
+        "GEMINI_CLI_HOME",
+        "GROK_HOME",
+        "KIMI_CODE_HOME",
+        "KIRO_HOME",
+        "HERMES_HOME",
+        "PRIME_AGENT_CODING_AGENT_DIR",
+        "CLINE_MCP_SETTINGS_PATH",
+        "PI_CODING_AGENT_DIR",
+    ];
+    let expected_name_only_relocation_vars = [
+        "HERMES_DATA_DIR_SUFFIX",
+        "OMP_PROFILE",
+        "PI_PROFILE",
+        "PI_CONFIG_DIR",
+    ];
+    let expected_all_relocation_vars = [
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "COPILOT_HOME",
+        "GEMINI_CLI_HOME",
+        "GROK_HOME",
+        "KIMI_CODE_HOME",
+        "KIRO_HOME",
+        "HERMES_HOME",
+        "HERMES_DATA_DIR_SUFFIX",
+        "PRIME_AGENT_CODING_AGENT_DIR",
+        "CLINE_MCP_SETTINGS_PATH",
+        "OMP_PROFILE",
+        "PI_PROFILE",
+        "PI_CODING_AGENT_DIR",
+        "PI_CONFIG_DIR",
+    ];
+
+    let posix = read_repo("bin/ai-memory");
+    let posix_env_loop = posix
+        .split_once("ENV_ARGS=()\nfor var in \\\n")
+        .and_then(|(_, rest)| rest.split_once("\ndo\n"))
+        .map(|(body, _)| body)
+        .expect("POSIX wrapper ENV_ARGS loop");
+    let posix_vars: Vec<&str> = posix_env_loop
+        .lines()
+        .map(|line| line.trim().trim_end_matches('\\').trim())
+        .filter(|line| !line.is_empty())
+        .collect();
+
+    let powershell = read_repo("bin/ai-memory.ps1");
+    let ps1_allowlist = powershell
+        .split_once("foreach ($Name in @(")
+        .and_then(|(_, rest)| rest.split_once(")) {"))
+        .map(|(body, _)| body)
+        .expect("PowerShell wrapper env allowlist");
+    let ps1_vars: Vec<&str> = ps1_allowlist
+        .lines()
+        .filter_map(|line| {
+            let item = line.trim().trim_end_matches(',').trim();
+            item.strip_prefix('"')?.strip_suffix('"')
+        })
+        .collect();
+
+    // `bin/ai-memory.ps1` sets `AI_MEMORY_HOOK_PLATFORM=windows` and
+    // `AI_MEMORY_HOOKS_HOST_ROOT=...` unconditionally in `$DockerArgs`; every
+    // other variable in `ENV_ARGS` must match `bin/ai-memory.ps1` in order.
+    let posix_minus_hook_defaults: Vec<&str> = posix_vars
+        .iter()
+        .copied()
+        .filter(|name| {
+            !matches!(
+                *name,
+                "AI_MEMORY_HOOK_PLATFORM" | "AI_MEMORY_HOOKS_HOST_ROOT"
+            )
+        })
+        .collect();
+    assert_eq!(
+        posix_minus_hook_defaults, ps1_vars,
+        "POSIX and PowerShell wrapper env allowlists drifted"
+    );
+
+    // Keep host desktop XDG_CONFIG_HOME out of both wrappers so Linux helper
+    // defaults never change unexpectedly when XDG_CONFIG_HOME is exported.
+    assert!(!posix_vars.contains(&"XDG_CONFIG_HOME"));
+    assert!(!ps1_vars.contains(&"XDG_CONFIG_HOME"));
+
+    for var in expected_all_relocation_vars {
+        assert!(
+            posix_vars.contains(&var) && ps1_vars.contains(&var),
+            "both wrappers must forward relocation variable {var}"
+        );
+    }
+
+    let mapped_body = powershell
+        .split_once("$HomeMappedRelocationVars = @(")
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .map(|(body, _)| body)
+        .expect("PowerShell $HomeMappedRelocationVars list");
+    let mapped_vars: Vec<&str> = mapped_body
+        .lines()
+        .filter_map(|line| {
+            let item = line.trim().trim_end_matches(',').trim();
+            item.strip_prefix('"')?.strip_suffix('"')
+        })
+        .collect();
+    assert_eq!(
+        mapped_vars, expected_path_relocation_vars,
+        "PowerShell $HomeMappedRelocationVars must list every path-valued relocation variable"
+    );
+    for var in expected_name_only_relocation_vars {
+        assert!(
+            !mapped_vars.contains(&var),
+            "name-only relocation variable {var} must not be rewritten as a path"
+        );
+    }
+    assert!(
+        powershell.contains("\"$Name=/host-home$RelocSuffix\"")
+            && powershell.contains("\"$Name=/host-home\""),
+        "PowerShell wrapper must rewrite $HOME-rooted relocation paths into /host-home"
+    );
+}
+
+#[test]
+fn docker_wrappers_mount_external_archive_dirs_and_verify_host_writes_contract() {
+    let posix = read_repo("bin/ai-memory");
+    assert!(
+        posix.contains("${HOST_ARCHIVE_DIR}:/host-archive:ro")
+            && posix.contains("${HOST_ARCHIVE_DIR}:/host-archive"),
+        "POSIX wrapper must mount external archive parent dirs at /host-archive (:ro for readers)"
+    );
+    assert!(
+        posix.contains("install-instructions | install-skills | uninstall | backup | backup-agents | export-okf | restore-agents)"),
+        "POSIX wrapper must include export-okf in WRITES_HOST_FILES"
+    );
+    assert!(
+        posix.contains("[ ! -s \"${EXPECTED_HOST_ARCHIVE}\" ]"),
+        "POSIX wrapper must verify non-empty host archive output after container exit"
+    );
+
+    let powershell = read_repo("bin/ai-memory.ps1");
+    assert!(
+        powershell.contains("${HostArchiveDir}:/host-archive:ro")
+            && powershell.contains("${HostArchiveDir}:/host-archive"),
+        "PowerShell wrapper must mount host archive parent dirs at /host-archive (:ro for readers)"
+    );
+    assert!(
+        powershell.contains("(Get-Item -LiteralPath $ExpectedHostArchive).Length -le 0"),
+        "PowerShell wrapper must verify non-empty host archive output after container exit"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn posix_wrapper_mounts_external_archive_dirs_and_verifies_host_output() {
+    let fake_home = tempfile::tempdir().unwrap();
+    let work_root = tempfile::tempdir().unwrap();
+    let work_sub = work_root.path().join("subdir");
+    std::fs::create_dir_all(&work_sub).unwrap();
+    let ext_tmp = tempfile::tempdir().unwrap();
+    let canon_ext = std::fs::canonicalize(ext_tmp.path()).unwrap();
+    let canon_work_root = std::fs::canonicalize(work_root.path()).unwrap();
+
+    let bin_dir = tempfile::tempdir().unwrap();
+    let docker_args_file = bin_dir.path().join("docker-args.txt");
+    let docker = bin_dir.path().join("docker");
+    // Fake docker records argv and, in the default case,
+    // simulates writing a gzip archive into the bind-mounted /host-archive dir
+    // (or directly to the host path when inside $HOME / $PWD).
+    std::fs::write(
+        &docker,
+        "#!/usr/bin/env bash\n\
+         set -euo pipefail\n\
+         if [ \"${1:-}\" = info ]; then\n\
+           printf '[name=seccomp,profile=default]\\n'\n\
+           exit 0\n\
+         fi\n\
+         printf '%s\\n' \"$@\" >\"${AI_MEMORY_TEST_DOCKER_ARGS}\"\n\
+         if [ \"${AI_MEMORY_TEST_BACKUP_RESULT}\" = engine-error ]; then exit 125; fi\n\
+         if [ \"${AI_MEMORY_TEST_BACKUP_RESULT}\" = exit-42 ]; then exit 42; fi\n\
+         if [ \"${AI_MEMORY_TEST_BACKUP_RESULT}\" = empty ]; then\n\
+           for a in \"$@\"; do\n\
+             if [ \"$a\" = AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS=1 ]; then exit 42; fi\n\
+           done\n\
+           exit 0\n\
+         fi\n\
+         if [ \"${AI_MEMORY_TEST_BACKUP_RESULT}\" = unshared ]; then\n\
+           exit 0\n\
+         fi\n\
+         host_archive_dir=\"\"\n\
+         prev=\"\"\n\
+         dest=\"\"\n\
+         for a in \"$@\"; do\n\
+           if [ \"$prev\" = \"-v\" ]; then\n\
+             case \"$a\" in\n\
+               *:/host-archive) host_archive_dir=\"${a%:/host-archive}\" ;;\n\
+             esac\n\
+           fi\n\
+           if [ \"$prev\" = \"--project\" ]; then\n\
+             prev=\"\"\n\
+             continue\n\
+           fi\n\
+           case \"$a\" in\n\
+             --to=*) dest=\"${a#--to=}\" ;;\n\
+             -o=*) dest=\"${a#-o=}\" ;;\n\
+             --*)\n\
+               if [ \"$prev\" = \"--to\" ] || [ \"$prev\" = \"-o\" ]; then dest=\"$a\"; fi\n\
+               ;;\n\
+             -o?*) dest=\"${a#-o}\" ;;\n\
+             *)\n\
+               if [ \"$prev\" = \"--to\" ] || [ \"$prev\" = \"-o\" ]; then dest=\"$a\"; fi\n\
+               ;;\n\
+           esac\n\
+           prev=\"$a\"\n\
+         done\n\
+         case \"$dest\" in\n\
+           /host-archive/*)\n\
+             if [ -n \"$host_archive_dir\" ]; then\n\
+               printf 'gzip-bytes' >\"${host_archive_dir}/${dest#/host-archive/}\"\n\
+             fi\n\
+             ;;\n\
+         esac\n\
+         exit 0\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let run_case = |args: &[&str], backup_result: &str| -> (std::process::Output, String) {
+        let _ = std::fs::remove_file(&docker_args_file);
+        let output = shell_script_command(&repo_root().join("bin/ai-memory"))
+            .current_dir(&work_sub)
+            .args(args)
+            .env("AI_MEMORY_DOCKER", &docker)
+            .env("AI_MEMORY_TEST_DOCKER_ARGS", &docker_args_file)
+            .env("AI_MEMORY_TEST_BACKUP_RESULT", backup_result)
+            .env("AI_MEMORY_NO_TTY", "1")
+            .env("AI_MEMORY_NO_VERSION_CHECK", "1")
+            .env("AI_MEMORY_DATA_VOLUME", "test-ai-memory-data")
+            .env("HOME", fake_home.path())
+            .env_remove("AI_MEMORY_SERVER_URL")
+            .env_remove("AI_MEMORY_DATA_DIR")
+            .output()
+            .unwrap();
+        let recorded = std::fs::read_to_string(&docker_args_file).unwrap_or_default();
+        (output, recorded)
+    };
+
+    // 1. Writer subcommands targeting external /tmp paths (all flag spellings) + ../ escape.
+    let snap = ext_tmp.path().join("snap.tar.gz");
+    let (out, recorded) = run_case(&["backup", "--to", &snap.to_string_lossy()], "write");
+    assert!(
+        out.status.success(),
+        "backup --to /tmp/... failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        recorded.contains(&format!("-v\n{}:/host-archive\n", canon_ext.display())),
+        "expected rw /host-archive mount; got {recorded}"
+    );
+    assert!(
+        recorded.contains("--to\n/host-archive/snap.tar.gz"),
+        "expected --to rewritten to /host-archive/snap.tar.gz; got {recorded}"
+    );
+    assert!(snap.metadata().unwrap().len() > 0);
+
+    let okf = ext_tmp.path().join("okf.tar.gz");
+    let (out, recorded) = run_case(
+        &[
+            "export-okf",
+            "--project",
+            "-o",
+            &format!("-o={}", okf.display()),
+        ],
+        "write",
+    );
+    assert!(
+        out.status.success(),
+        "export-okf -o=... failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        recorded.contains("--project\n-o\n-o=/host-archive/okf.tar.gz"),
+        "value of --project must be skipped and -o= rewritten; got {recorded}"
+    );
+    assert!(okf.metadata().unwrap().len() > 0);
+
+    let inline_short = ext_tmp.path().join("inline.tar.gz");
+    let (out, recorded) = run_case(
+        &["backup-agents", &format!("-o{}", inline_short.display())],
+        "write",
+    );
+    assert!(out.status.success());
+    assert!(
+        recorded.contains("-o/host-archive/inline.tar.gz"),
+        "expected -o<path> rewritten; got {recorded}"
+    );
+    assert!(inline_short.metadata().unwrap().len() > 0);
+
+    let (out, recorded) = run_case(&["backup", "--to=../escaped.tar.gz"], "write");
+    assert!(out.status.success());
+    assert!(
+        recorded.contains(&format!(
+            "-v\n{}:/host-archive\n",
+            canon_work_root.display()
+        )),
+        "expected ../ path escaping /work to mount canonical parent; got {recorded}"
+    );
+    assert!(recorded.contains("--to=/host-archive/escaped.tar.gz"));
+    assert!(work_root.path().join("escaped.tar.gz").exists());
+
+    // 2. Simulated unshared VM / remote DOCKER_HOST: container exits 0 without
+    // creating the host file -> wrapper MUST exit non-zero naming the host path.
+    let unshared = ext_tmp.path().join("unshared.tar.gz");
+    let (out, _) = run_case(&["backup", "--to", &unshared.to_string_lossy()], "unshared");
+    assert!(
+        !out.status.success(),
+        "unshared/remote daemon leaving host archive absent must fail"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&canon_ext.join("unshared.tar.gz").display().to_string()),
+        "diagnostic must name the missing host archive path; got {stderr}"
+    );
+
+    let empty = ext_tmp.path().join("empty.tar.gz");
+    let empty_args = ["backup-agents", "--to", &empty.to_string_lossy()];
+    let (out, _) = run_case(&empty_args, "empty");
+    assert!(out.status.success(), "{out:?}");
+    assert!(!empty.exists());
+    let (out, _) = run_case(&empty_args, "unshared");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "old image did not write an archive"
+    );
+    let (out, _) = run_case(&empty_args, "engine-error");
+    assert_eq!(out.status.code(), Some(125));
+
+    // In-$PWD target (NEEDS_ARCHIVE_MOUNT=0, EXPECTED_HOST_ARCHIVE set) also succeeds on empty selection.
+    let (out, recorded) = run_case(&["backup-agents", "--to", "./empty-local.tar.gz"], "empty");
+    assert!(out.status.success(), "{out:?}");
+    assert!(!recorded.contains("/host-archive"));
+    assert!(recorded.contains("AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS=1"));
+    assert!(!work_sub.join("empty-local.tar.gz").exists());
+
+    // Negative control: REPORT_EMPTY_BACKUP is scoped strictly to backup-agents; backup --to exiting 42 stays 42.
+    let (out, recorded) = run_case(&["backup", "--to", &empty.to_string_lossy()], "exit-42");
+    assert_eq!(out.status.code(), Some(42));
+    assert!(!recorded.contains("AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS"));
+
+    // backup-agents --dry-run creates no file by design, so exit 0 is preserved.
+    let dry = ext_tmp.path().join("dry.tar.gz");
+    let (out, recorded) = run_case(
+        &["backup-agents", "--dry-run", "--to", &dry.to_string_lossy()],
+        "empty",
+    );
+    assert!(
+        out.status.success(),
+        "backup-agents --dry-run must not fail host archive check: {stderr}"
+    );
+    assert!(recorded.contains("--to\n/host-archive/dry.tar.gz"));
+    assert!(!recorded.contains("AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS"));
+
+    // Previewing an archive in a yet-to-be-created directory can still list assets.
+    let preview_path = "./new/snapshot.tar.gz";
+    let (out, recorded) = run_case(
+        &["backup-agents", "--dry-run", "--to", preview_path],
+        "empty",
+    );
+    assert!(
+        out.status.success(),
+        "backup-agents preview rejected a missing output parent: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(recorded.contains("--to\n./new/snapshot.tar.gz"));
+    assert!(!recorded.contains(":/host-archive"));
+    assert!(!work_sub.join("new").exists());
+
+    // 3. Intentional /data container path stays untouched and skips host check.
+    let (out, recorded) = run_case(&["backup", "--to", "/data/snap.tar.gz"], "unshared");
+    assert!(
+        out.status.success(),
+        "/data/snap.tar.gz must succeed without host post-check: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !recorded.contains("/host-archive"),
+        "/data path must not mount /host-archive; got {recorded}"
+    );
+    assert!(
+        recorded.contains("--to\n/data/snap.tar.gz"),
+        "/data path must stay untouched; got {recorded}"
+    );
+
+    // 4. Reader subcommands mount external parent read-only (:ro).
+    let (out, recorded) = run_case(
+        &["restore", "--from", &snap.to_string_lossy(), "--force"],
+        "unshared",
+    );
+    assert!(out.status.success());
+    assert!(
+        recorded.contains(&format!("-v\n{}:/host-archive:ro\n", canon_ext.display())),
+        "restore must mount external archive parent :ro; got {recorded}"
+    );
+    assert!(recorded.contains("--from\n/host-archive/snap.tar.gz"));
+
+    let (out, recorded) = run_case(
+        &["restore-agents", "-i", &inline_short.to_string_lossy()],
+        "unshared",
+    );
+    assert!(out.status.success());
+    assert!(recorded.contains(&format!("-v\n{}:/host-archive:ro\n", canon_ext.display())));
+    assert!(recorded.contains("-i\n/host-archive/inline.tar.gz"));
+
+    // 5. Invalid targets fail fast before invoking docker run.
+    for bad in [
+        ext_tmp
+            .path()
+            .join("missing-parent/snap.tar.gz")
+            .display()
+            .to_string(),
+        format!("{}/", ext_tmp.path().display()),
+        ext_tmp.path().display().to_string(),
+        "/root-level-snap.tar.gz".to_owned(),
+    ] {
+        let (out, recorded) = run_case(&["backup", "--to", &bad], "write");
+        assert!(
+            !out.status.success(),
+            "bad archive target {bad} must fail fast"
+        );
+        assert!(
+            !recorded.starts_with("run\n"),
+            "bad archive target {bad} must not invoke docker run; got {recorded}"
+        );
+    }
+}
+
+#[test]
+fn powershell_wrapper_mounts_external_archive_dirs_and_verifies_host_output() {
+    #[cfg(windows)]
+    let ps = ai_memory_test_support::powershell_exe();
+    #[cfg(not(windows))]
+    let ps = {
+        let available = Command::new("pwsh")
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "exit 0",
+            ])
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if !available {
+            return;
+        }
+        "pwsh"
+    };
+
+    let ext_tmp = tempfile::tempdir().unwrap();
+    let work_dir = tempfile::tempdir().unwrap();
+    let bin_dir = tempfile::tempdir().unwrap();
+    let docker_args_file = bin_dir.path().join("docker-args.txt");
+    #[cfg(windows)]
+    let docker = {
+        let script = bin_dir.path().join("docker.cmd");
+        std::fs::write(
+            &script,
+            "@echo off\r\n\
+             >\"%AI_MEMORY_TEST_DOCKER_ARGS%\" echo %*\r\n\
+             if \"%AI_MEMORY_TEST_BACKUP_RESULT%\"==\"engine-error\" exit /b 125\r\n\
+             if \"%AI_MEMORY_TEST_BACKUP_RESULT%\"==\"exit-42\" exit /b 42\r\n\
+             if \"%AI_MEMORY_TEST_BACKUP_RESULT%\"==\"empty\" (\r\n\
+               findstr /C:\"AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS=1\" \"%AI_MEMORY_TEST_DOCKER_ARGS%\" >nul\r\n\
+               if not errorlevel 1 exit /b 42\r\n\
+             )\r\n\
+             exit /b 0\r\n",
+        )
+        .unwrap();
+        script
+    };
+    #[cfg(not(windows))]
+    let docker = {
+        use std::os::unix::fs::PermissionsExt as _;
+        let script = bin_dir.path().join("docker");
+        std::fs::write(
+            &script,
+            "#!/usr/bin/env bash\n\
+             printf '%s\\n' \"$@\" >\"$AI_MEMORY_TEST_DOCKER_ARGS\"\n\
+             if [ \"$AI_MEMORY_TEST_BACKUP_RESULT\" = engine-error ]; then exit 125; fi\n\
+             if [ \"$AI_MEMORY_TEST_BACKUP_RESULT\" = exit-42 ]; then exit 42; fi\n\
+             if [ \"$AI_MEMORY_TEST_BACKUP_RESULT\" = empty ]; then\n\
+               for a in \"$@\"; do\n\
+                 if [ \"$a\" = AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS=1 ]; then exit 42; fi\n\
+               done\n\
+             fi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    };
+
+    let run_ps1 = |args: &[&str], backup_result: &str| -> (std::process::Output, String) {
+        let _ = std::fs::remove_file(&docker_args_file);
+        let mut cmd = Command::new(ps);
+        #[cfg(windows)]
+        cmd.args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ]);
+        #[cfg(not(windows))]
+        cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File"]);
+        let out = cmd
+            .current_dir(work_dir.path())
+            .arg(repo_root().join("bin/ai-memory.ps1"))
+            .args(args)
+            .env("AI_MEMORY_DOCKER", &docker)
+            .env("AI_MEMORY_TEST_DOCKER_ARGS", &docker_args_file)
+            .env("AI_MEMORY_TEST_BACKUP_RESULT", backup_result)
+            .env("AI_MEMORY_DATA_VOLUME", "test-ai-memory-data")
+            .env_remove("AI_MEMORY_DATA_DIR")
+            .output()
+            .unwrap();
+        let recorded = std::fs::read_to_string(&docker_args_file).unwrap_or_default();
+        (out, recorded)
+    };
+
+    // Unshared/remote daemon exiting 0 without creating the host archive fails.
+    let unshared = ext_tmp.path().join("unshared.tar.gz");
+    let (out, recorded) = run_ps1(&["backup", "--to", &unshared.to_string_lossy()], "unshared");
+    assert!(
+        !out.status.success(),
+        "PowerShell wrapper must fail when host archive is absent after exit 0"
+    );
+    assert!(
+        recorded.contains(":/host-archive") && recorded.contains("/host-archive/unshared.tar.gz"),
+        "PowerShell wrapper must mount /host-archive and rewrite --to; got {recorded}"
+    );
+
+    let empty = ext_tmp.path().join("empty.tar.gz");
+    let empty_args = ["backup-agents", "--to", &empty.to_string_lossy()];
+    let (out, _) = run_ps1(&empty_args, "empty");
+    assert!(out.status.success(), "{out:?}");
+    assert!(!empty.exists());
+    let (out, _) = run_ps1(&empty_args, "unshared");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "old image did not write an archive"
+    );
+    let (out, _) = run_ps1(&empty_args, "engine-error");
+    assert_eq!(out.status.code(), Some(125));
+
+    let (out, recorded) = run_ps1(&["backup-agents", "--to", "./empty-local.tar.gz"], "empty");
+    assert!(out.status.success(), "{out:?}");
+    assert!(!recorded.contains("/host-archive"));
+    assert!(recorded.contains("AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS=1"));
+    assert!(!work_dir.path().join("empty-local.tar.gz").exists());
+
+    let home = Command::new(ps)
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n[Console]::Write($HOME)",
+        ])
+        .output()
+        .unwrap();
+    assert!(home.status.success(), "{home:?}");
+    let home = String::from_utf8(home.stdout).unwrap();
+    let home_archive_dir = tempfile::tempdir_in(home).unwrap();
+    let archive = home_archive_dir.path().join("snapshot.tar.gz");
+    std::fs::write(&archive, b"backup fixture").unwrap();
+    let container_archive = format!(
+        "/host-home/{}/snapshot.tar.gz",
+        home_archive_dir
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+    );
+    let (out, recorded) = run_ps1(
+        &["backup", &format!("--to={}", archive.display())],
+        "unshared",
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        recorded.contains(&format!("--to={container_archive}")),
+        "{recorded}"
+    );
+    assert!(!recorded.contains("/host-archive"), "{recorded}");
+
+    let (out, recorded) = run_ps1(
+        &["restore", "--from", &archive.to_string_lossy()],
+        "unshared",
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(recorded.contains(&container_archive), "{recorded}");
+    assert!(!recorded.contains("/host-archive"), "{recorded}");
+
+    let (out, recorded) = run_ps1(&["backup", "--to", &empty.to_string_lossy()], "exit-42");
+    assert_eq!(out.status.code(), Some(42));
+    assert!(!recorded.contains("AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS"));
+
+    let (out, recorded) = run_ps1(
+        &[
+            "backup-agents",
+            "--dry-run",
+            "--to",
+            &empty.to_string_lossy(),
+        ],
+        "empty",
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(!recorded.contains("AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS"));
+
+    // /data/snap.tar.gz stays untouched and succeeds.
+    let (out, recorded) = run_ps1(&["backup", "--to", "/data/snap.tar.gz"], "unshared");
+    assert!(
+        out.status.success(),
+        "PowerShell /data/snap.tar.gz failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!recorded.contains("/host-archive"));
+    assert!(recorded.contains("/data/snap.tar.gz"));
+
+    // restore --from mounts :ro and rewrites to /host-archive/snap.tar.gz.
+    let snap = ext_tmp.path().join("snap.tar.gz");
+    std::fs::write(&snap, b"gzip-bytes").unwrap();
+    let (out, recorded) = run_ps1(&["restore", "--from", &snap.to_string_lossy()], "unshared");
+    assert!(
+        out.status.success(),
+        "PowerShell restore failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        recorded.contains(":/host-archive:ro") && recorded.contains("/host-archive/snap.tar.gz"),
+        "PowerShell restore must mount /host-archive:ro; got {recorded}"
+    );
+
+    let preview_parent = ext_tmp.path().join("new");
+    let preview = preview_parent.join("snapshot.tar.gz");
+    let preview_path = preview.to_string_lossy();
+    let (out, recorded) = run_ps1(
+        &["backup-agents", "--dry-run", "--to", &preview_path],
+        "empty",
+    );
+    assert!(
+        out.status.success(),
+        "PowerShell backup-agents preview rejected a missing output parent: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(recorded.contains(preview_path.as_ref()));
+    assert!(!recorded.contains(":/host-archive"));
+    assert!(!preview_parent.exists());
+
+    let (out, recorded) = run_ps1(&["backup-agents", "--to", &preview_path], "empty");
+    assert!(!out.status.success());
+    assert!(recorded.is_empty());
 }
 
 #[test]
@@ -783,22 +1491,130 @@ fn install_ps1_keeps_its_safety_checks() {
 
 #[test]
 fn github_actions_are_pinned_to_full_commits() {
-    for path in [".github/workflows/ci.yml", ".github/workflows/release.yml"] {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let workflows_dir = repo_root().join(".github/workflows");
+    let mut workflow_files = Vec::new();
+    for entry in std::fs::read_dir(&workflows_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("yml") {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            workflow_files.push(format!(".github/workflows/{name}"));
+        }
+    }
+    workflow_files.sort();
+    assert!(!workflow_files.is_empty());
+
+    let mut used_by_workflow: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for path in &workflow_files {
         let workflow = read_repo(path);
-        for line in workflow.lines().filter(|line| line.contains("uses: ")) {
-            let Some(reference) = line
-                .split('@')
-                .nth(1)
-                .and_then(|value| value.split_whitespace().next())
+        let actions = used_by_workflow.entry(path.clone()).or_default();
+        for line in workflow.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            let Some(uses_rhs) = trimmed
+                .strip_prefix("- uses:")
+                .or_else(|| trimmed.strip_prefix("uses:"))
+                .map(str::trim_start)
             else {
                 continue;
+            };
+            let spec = uses_rhs.split_whitespace().next().unwrap_or("");
+            let Some((target, reference)) = spec.split_once('@') else {
+                panic!("{path} action is missing @commit pin: {line}");
             };
             assert!(
                 reference.len() == 40 && reference.chars().all(|c| c.is_ascii_hexdigit()),
                 "{path} action is not pinned to a full commit: {line}"
             );
+            let mut segments = target.split('/');
+            let owner = segments.next().unwrap_or("");
+            let repo = segments.next().unwrap_or("");
+            assert!(
+                !owner.is_empty() && !repo.is_empty(),
+                "{path} action must name owner/repo: {line}"
+            );
+            actions.insert(format!(
+                "{}/{}@{reference}",
+                owner.to_ascii_lowercase(),
+                repo.to_ascii_lowercase()
+            ));
         }
     }
+
+    let lock = read_repo(".github/workflows/actions.lock");
+    let mut lock_workflows: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut lock_deps: BTreeSet<String> = BTreeSet::new();
+    let mut section = "";
+    let mut current_workflow: Option<String> = None;
+    let mut current_dep: Option<String> = None;
+    for line in lock.lines() {
+        if line == "workflows:" {
+            section = "workflows";
+            current_workflow = None;
+            continue;
+        }
+        if line == "dependencies:" {
+            section = "dependencies";
+            current_workflow = None;
+            continue;
+        }
+        match section {
+            "workflows" => {
+                if let Some(wf) = line
+                    .strip_prefix("    '")
+                    .and_then(|rest| rest.strip_suffix("':"))
+                {
+                    current_workflow = Some(wf.to_string());
+                    lock_workflows.entry(wf.to_string()).or_default();
+                } else if let Some(dep) = line
+                    .strip_prefix("        - '")
+                    .and_then(|rest| rest.strip_suffix('\''))
+                {
+                    let wf = current_workflow
+                        .as_ref()
+                        .expect("workflow item must follow workflow header");
+                    lock_workflows.get_mut(wf).unwrap().insert(dep.to_string());
+                }
+            }
+            "dependencies" => {
+                if let Some(dep) = line
+                    .strip_prefix("    '")
+                    .and_then(|rest| rest.strip_suffix("':"))
+                {
+                    current_dep = Some(dep.to_string());
+                    assert!(
+                        lock_deps.insert(dep.to_string()),
+                        "duplicate dependency in actions.lock: {dep}"
+                    );
+                } else if let Some(sha) = line
+                    .strip_prefix("        commit: 'sha1-")
+                    .and_then(|rest| rest.strip_suffix('\''))
+                {
+                    let dep = current_dep
+                        .as_ref()
+                        .expect("commit must follow dependency header");
+                    assert!(
+                        dep.ends_with(&format!("@{sha}")),
+                        "actions.lock commit mismatch for {dep}: {sha}"
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    assert_eq!(
+        used_by_workflow, lock_workflows,
+        ".github/workflows/*.yml uses: pins drifted from .github/workflows/actions.lock workflows"
+    );
+    let all_used: BTreeSet<String> = used_by_workflow.values().flatten().cloned().collect();
+    assert_eq!(
+        all_used, lock_deps,
+        ".github/workflows/*.yml uses: pins drifted from .github/workflows/actions.lock dependencies"
+    );
 }
 
 #[test]
@@ -1248,6 +2064,13 @@ fn run_wrapper_with_fake_docker_env(
         .env_remove("KIMI_CODE_HOME")
         .env_remove("KIRO_HOME")
         .env_remove("HERMES_HOME")
+        .env_remove("HERMES_DATA_DIR_SUFFIX")
+        .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
+        .env_remove("CLINE_MCP_SETTINGS_PATH")
+        .env_remove("OMP_PROFILE")
+        .env_remove("PI_PROFILE")
+        .env_remove("PI_CODING_AGENT_DIR")
+        .env_remove("PI_CONFIG_DIR")
         .env_remove("AI_MEMORY_LLM_COMPAT_STREAM")
         // Guarantees the "unset" case in
         // `posix_wrapper_forwards_embedding_prefixes_by_presence_not_non_emptiness`
@@ -1345,7 +2168,7 @@ fn powershell_wrapper_trims_paths_with_single_character_separators() {
 
     assert_eq!(
         wrapper.matches(r"TrimEnd([char[]]@('/', '\'))").count(),
-        2,
+        4,
         "PowerShell TrimEnd arguments must contain individual characters"
     );
     assert!(
@@ -3421,6 +4244,61 @@ mod slow {
         }
     }
 
+    /// `install-mcp`, `setup-agent`, `install-skills`, `doctor` and
+    /// `uninstall` resolve Prime Agent's, Cline's, Hermes's and OMP's config
+    /// paths from these variables inside the helper.
+    #[cfg(unix)]
+    #[test]
+    fn wrapper_forwards_mcp_relocation_vars_to_helper_container() {
+        let relocations = [
+            ("HERMES_DATA_DIR_SUFFIX", "-work"),
+            ("PRIME_AGENT_CODING_AGENT_DIR", "/home/alice/.prime"),
+            ("CLINE_MCP_SETTINGS_PATH", "/home/alice/cline.json"),
+            ("OMP_PROFILE", "work"),
+            ("PI_PROFILE", "work"),
+            ("PI_CODING_AGENT_DIR", "/home/alice/.pi-agent"),
+            ("PI_CONFIG_DIR", ".omp-alt"),
+        ];
+
+        for subcommand in [
+            "install-mcp",
+            "setup-agent",
+            "install-skills",
+            "doctor",
+            "uninstall",
+        ] {
+            let args_with_env = run_wrapper_with_fake_docker_env(
+                &[subcommand],
+                FakeInfo::Docker("[name=seccomp,profile=default]"),
+                None,
+                None,
+                None,
+                &relocations,
+            );
+            for (var, _) in relocations {
+                assert!(
+                    args_with_env.contains(&format!("-e\n{var}")),
+                    "wrapper must forward {var} for {subcommand}; got {args_with_env}"
+                );
+            }
+
+            let args_unset = run_wrapper_with_fake_docker_env(
+                &[subcommand],
+                FakeInfo::Docker("[name=seccomp,profile=default]"),
+                None,
+                None,
+                None,
+                &[],
+            );
+            for (var, _) in relocations {
+                assert!(
+                    !args_unset.contains(&format!("-e\n{var}")),
+                    "wrapper must omit unset {var} for {subcommand}; got {args_unset}"
+                );
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn rootless_docker_uses_root_uid_only_for_host_config_commands() {
@@ -3439,6 +4317,7 @@ mod slow {
             "backup",
             "restore",
             "backup-agents",
+            "export-okf",
             "restore-agents",
         ] {
             let args = run_wrapper_with_fake_docker(&[subcommand], rootless_info);
@@ -3517,6 +4396,7 @@ mod slow {
             "backup",
             "restore",
             "backup-agents",
+            "export-okf",
             "restore-agents",
         ] {
             let args = run_wrapper_with_fake_selinux(&[subcommand], selinux_info, "Enforcing");
@@ -3979,6 +4859,184 @@ mod slow {
         }
     }
 
+    #[test]
+    fn powershell_wrapper_maps_home_relocation_paths_to_container_home() {
+        #[cfg(windows)]
+        let ps = ai_memory_test_support::powershell_exe();
+        #[cfg(not(windows))]
+        let ps = {
+            let available = Command::new("pwsh")
+                .args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "exit 0",
+                ])
+                .output()
+                .is_ok_and(|out| out.status.success());
+            if !available {
+                return;
+            }
+            "pwsh"
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let docker_args = tmp.path().join("docker-args.txt");
+        #[cfg(windows)]
+        let docker = {
+            let script = tmp.path().join("docker.cmd");
+            std::fs::write(
+                &script,
+                "@echo off\r\n>\"%AI_MEMORY_TEST_DOCKER_ARGS%\" echo %*\r\nexit /b 0\r\n",
+            )
+            .unwrap();
+            script
+        };
+        #[cfg(not(windows))]
+        let docker = {
+            use std::os::unix::fs::PermissionsExt as _;
+            let script = tmp.path().join("docker");
+            std::fs::write(
+                &script,
+                "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" >\"$AI_MEMORY_TEST_DOCKER_ARGS\"\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            script
+        };
+
+        let mut home_probe = Command::new(ps);
+        home_probe.args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "(Resolve-Path -LiteralPath $HOME).Path",
+        ]);
+        #[cfg(not(windows))]
+        {
+            let fake_home = tmp.path().join("home");
+            std::fs::create_dir_all(&fake_home).unwrap();
+            home_probe.env("HOME", &fake_home);
+        }
+        let home_out = home_probe.output().unwrap();
+        assert!(home_out.status.success());
+        let resolved_home = String::from_utf8_lossy(&home_out.stdout).trim().to_owned();
+        let resolved_home_path = std::path::Path::new(&resolved_home);
+
+        let prime_dir = resolved_home_path.join(".prime-work").display().to_string();
+        let cline_file = format!(
+            "{}/nested/../cline/settings.json",
+            resolved_home.replace('\\', "/")
+        );
+
+        let run_ps1 = |extra_env: &[(&str, &str)]| -> String {
+            let mut command = Command::new(ps);
+            #[cfg(windows)]
+            command.args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ]);
+            #[cfg(not(windows))]
+            command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File"]);
+            command
+                .arg(repo_root().join("bin/ai-memory.ps1"))
+                .args(["install-mcp", "--client", "prime-agent"])
+                .env("AI_MEMORY_DOCKER", &docker)
+                .env("AI_MEMORY_TEST_DOCKER_ARGS", &docker_args)
+                .env("AI_MEMORY_DATA_VOLUME", "test-ai-memory-data")
+                .env_remove("AI_MEMORY_DATA_DIR")
+                .env_remove("CLAUDE_CONFIG_DIR")
+                .env_remove("CODEX_HOME")
+                .env_remove("COPILOT_HOME")
+                .env_remove("GEMINI_CLI_HOME")
+                .env_remove("GROK_HOME")
+                .env_remove("KIMI_CODE_HOME")
+                .env_remove("KIRO_HOME")
+                .env_remove("HERMES_HOME")
+                .env_remove("HERMES_DATA_DIR_SUFFIX")
+                .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
+                .env_remove("CLINE_MCP_SETTINGS_PATH")
+                .env_remove("OMP_PROFILE")
+                .env_remove("PI_PROFILE")
+                .env_remove("PI_CODING_AGENT_DIR")
+                .env_remove("PI_CONFIG_DIR");
+            #[cfg(not(windows))]
+            command.env("HOME", &resolved_home);
+            for (name, value) in extra_env {
+                command.env(name, value);
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "PowerShell wrapper failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            std::fs::read_to_string(&docker_args).unwrap()
+        };
+
+        let mapped_args = run_ps1(&[
+            ("PRIME_AGENT_CODING_AGENT_DIR", &prime_dir),
+            ("CLINE_MCP_SETTINGS_PATH", &cline_file),
+            ("PI_CODING_AGENT_DIR", &resolved_home),
+            ("CODEX_HOME", "/host-home/.codex-already"),
+            ("OMP_PROFILE", "work"),
+            ("PI_CONFIG_DIR", ".omp-alt"),
+            ("HERMES_DATA_DIR_SUFFIX", "-dev"),
+        ]);
+        assert!(
+            mapped_args.contains("PRIME_AGENT_CODING_AGENT_DIR=/host-home/.prime-work"),
+            "expected $HOME subpath mapped to /host-home/.prime-work; got {mapped_args}"
+        );
+        assert!(
+            mapped_args.contains("CLINE_MCP_SETTINGS_PATH=/host-home/cline/settings.json"),
+            "expected forward-slash/../ $HOME subpath normalized to /host-home/cline/settings.json; got {mapped_args}"
+        );
+        assert!(
+            mapped_args.contains("PI_CODING_AGENT_DIR=/host-home"),
+            "expected exact $HOME mapped to /host-home; got {mapped_args}"
+        );
+        assert!(
+            !mapped_args.contains("CODEX_HOME="),
+            "already-mapped /host-home/... path must be forwarded by name; got {mapped_args}"
+        );
+        for name_only in [
+            "CODEX_HOME",
+            "OMP_PROFILE",
+            "PI_CONFIG_DIR",
+            "HERMES_DATA_DIR_SUFFIX",
+        ] {
+            assert!(
+                mapped_args.contains(&format!("-e {name_only}"))
+                    || mapped_args.contains(&format!("-e\n{name_only}")),
+                "expected {name_only} forwarded by name; got {mapped_args}"
+            );
+            assert!(
+                !mapped_args.contains(&format!("{name_only}=")),
+                "{name_only} must not be rewritten; got {mapped_args}"
+            );
+        }
+
+        let unset_args = run_ps1(&[]);
+        for name in [
+            "PRIME_AGENT_CODING_AGENT_DIR",
+            "CLINE_MCP_SETTINGS_PATH",
+            "OMP_PROFILE",
+            "HERMES_DATA_DIR_SUFFIX",
+        ] {
+            assert!(
+                !unset_args.contains(name),
+                "unset {name} must not be forwarded; got {unset_args}"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn podman_rootless_and_selinux_are_detected_without_the_docker_only_field() {
@@ -3996,6 +5054,7 @@ mod slow {
             "backup",
             "restore",
             "backup-agents",
+            "export-okf",
             "restore-agents",
         ] {
             let args = run_wrapper_with_fake_podman(&[subcommand], true, true, "Enforcing");

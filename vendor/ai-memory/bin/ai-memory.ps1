@@ -34,7 +34,7 @@ function Get-EnvOrDefault {
 # Resolve the real subcommand, skipping the global options that may precede
 # it. `--config` and `--data-dir` take a separate value, so their argument has
 # to be stepped over as well or it would be mistaken for the subcommand.
-function Get-WrapperSubcommand {
+function Get-WrapperSubcommandIndex {
     param([string[]]$WrapperArgs)
 
     $Index = 0
@@ -45,20 +45,30 @@ function Get-WrapperSubcommand {
                 [string]::IsNullOrEmpty($WrapperArgs[$Index + 1]) -or
                 ($WrapperArgs[$Index + 1].Length -gt 1 -and
                     $WrapperArgs[$Index + 1].StartsWith("-"))) {
-                return ""
+                return -1
             }
             $Index += 2
         } elseif ($Arg -clike "--config=*" -or $Arg -clike "--data-dir=*") {
             if ($Arg.EndsWith("=")) {
-                return ""
+                return -1
             }
             $Index += 1
         } elseif ($Arg.StartsWith("-")) {
             # Leave unknown and malformed options to the CLI parser.
-            return ""
+            return -1
         } else {
-            return $Arg
+            return $Index
         }
+    }
+    return -1
+}
+
+function Get-WrapperSubcommand {
+    param([string[]]$WrapperArgs)
+
+    $SubIndex = Get-WrapperSubcommandIndex $WrapperArgs
+    if ($SubIndex -ge 0) {
+        return $WrapperArgs[$SubIndex]
     }
     return ""
 }
@@ -118,9 +128,55 @@ function Get-NativeHostBin {
 }
 
 $VolumeTokenFile = if ($env:LOCALAPPDATA) {
-    Join-Path $env:LOCALAPPDATA "ai-memory\server-token"
+    Join-Path (Join-Path $env:LOCALAPPDATA "ai-memory") "server-token"
 } else {
-    Join-Path $HOME ".local\share\ai-memory\server-token"
+    Join-Path (Join-Path (Join-Path $HOME ".local") "share") (Join-Path "ai-memory" "server-token")
+}
+
+function Test-AiMemoryWindows {
+    return ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT)
+}
+
+# Windows has no mode bits for 0600, so a new file takes the access list of the
+# folder it is created in. A read grant above %LOCALAPPDATA% (a sandbox group,
+# say) would then reach the bearer this wrapper copies there, and a spooled or
+# configured hook entry carries that bearer. The POSIX wrapper writes the same
+# copy under `umask 077`; mirror the native writer
+# (`path_util::restrict_to_owner`) and the hook bundle's
+# `New-AiMemoryPrivateDirectory` here, so the copy is owner-only on both
+# platforms (docs/security-boundaries.md row 10m). The account is named by SID,
+# so the grant does not depend on the display language. Fail closed: the caller
+# removes a token it cannot restrict rather than leave it readable.
+function Set-AiMemoryOwnerOnlyAcl {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][bool]$Directory
+    )
+    if (-not (Test-AiMemoryWindows)) {
+        $Mode = if ($Directory) { "700" } else { "600" }
+        if (-not (Get-Command chmod -ErrorAction SilentlyContinue)) {
+            throw "ai-memory: chmod not found; could not restrict $Path to the current account"
+        }
+        & chmod $Mode $Path 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            throw "ai-memory: could not restrict $Path to the current account"
+        }
+        return
+    }
+    $Sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    if ($Sid -notmatch '^S-1-\d+(-\d+)+$') { throw "unexpected account SID" }
+    $Grant = if ($Directory) { "*${Sid}:(OI)(CI)F" } else { "*${Sid}:F" }
+    # System32 explicitly, so a Git for Windows or MSYS2 tool earlier on PATH
+    # cannot shadow icacls.
+    $Icacls = if ($env:SystemRoot) {
+        Join-Path $env:SystemRoot "System32\icacls.exe"
+    } else {
+        "icacls.exe"
+    }
+    & $Icacls $Path /inheritance:r /grant:r $Grant /q | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "ai-memory: could not restrict $Path to the current account"
+    }
 }
 
 function Test-VolumeTokenApplies {
@@ -168,10 +224,59 @@ function Update-VolumeToken {
         return
     }
     $TokenDir = Split-Path -Parent $VolumeTokenFile
-    New-Item -ItemType Directory -Force -Path $TokenDir | Out-Null
-    $Temporary = "$VolumeTokenFile.tmp.$PID"
-    [IO.File]::WriteAllText($Temporary, "$Token`n", [Text.UTF8Encoding]::new($false))
-    Move-Item -LiteralPath $Temporary -Destination $VolumeTokenFile -Force
+    if (-not (Test-Path -LiteralPath $TokenDir -PathType Container)) {
+        $TokenParent = Split-Path -Parent $TokenDir
+        if ($TokenParent -and -not (Test-Path -LiteralPath $TokenParent -PathType Container)) {
+            [IO.Directory]::CreateDirectory($TokenParent) | Out-Null
+        }
+        $StageDir = "$TokenDir.tmp.$PID.$([Guid]::NewGuid().ToString('N'))"
+        [IO.Directory]::CreateDirectory($StageDir) | Out-Null
+        try {
+            Set-AiMemoryOwnerOnlyAcl -Path $StageDir -Directory $true
+            try {
+                [IO.Directory]::Move($StageDir, $TokenDir)
+            } catch {
+                if (-not (Test-Path -LiteralPath $TokenDir -PathType Container)) {
+                    throw
+                }
+                [IO.Directory]::Delete($StageDir)
+            }
+        } catch {
+            if (Test-Path -LiteralPath $StageDir) {
+                Remove-Item -LiteralPath $StageDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            throw
+        }
+    }
+    $Temporary = "$VolumeTokenFile.tmp.$PID.$([Guid]::NewGuid().ToString('N'))"
+    # Open exclusively, restrict, then write: FileShare::None blocks concurrent
+    # data readers before inheritance is stripped (icacls uses READ_CONTROL |
+    # WRITE_DAC, which works while the stream is open), and chmod 600 restricts
+    # the open inode on Unix before any token byte is written. An existing copy
+    # is replaced by the move, so one written before this fix loses its
+    # inherited grant too. A restriction failure removes the staging file.
+    $Stream = $null
+    try {
+        $Stream = [IO.FileStream]::new(
+            $Temporary,
+            [IO.FileMode]::CreateNew,
+            [IO.FileAccess]::Write,
+            [IO.FileShare]::None
+        )
+        Set-AiMemoryOwnerOnlyAcl -Path $Temporary -Directory $false
+        $Bytes = [Text.UTF8Encoding]::new($false).GetBytes("$Token`n")
+        $Stream.Write($Bytes, 0, $Bytes.Length)
+        $Stream.Flush($true)
+        $Stream.Dispose()
+        $Stream = $null
+        Move-Item -Force -LiteralPath $Temporary -Destination $VolumeTokenFile
+    } catch {
+        if ($null -ne $Stream) {
+            $Stream.Dispose()
+        }
+        Remove-Item -LiteralPath $Temporary -Force -ErrorAction SilentlyContinue
+        throw
+    }
     Use-VolumeToken
 }
 
@@ -304,6 +409,25 @@ if ($env:AI_MEMORY_DATA_DIR -and (Test-Path -LiteralPath $env:AI_MEMORY_DATA_DIR
     $DockerArgs += @("-v", "${DataVolume}:/data")
 }
 
+# Path-valued agent relocation variables whose host path lies under $HomeRoot
+# must be rewritten to /host-home/... inside the Linux helper container (where
+# $HomePath is mounted at /host-home, not at C:\Users\...). Name-only relocation
+# variables (OMP_PROFILE, PI_PROFILE, PI_CONFIG_DIR, HERMES_DATA_DIR_SUFFIX) and
+# already-slash-rooted container paths stay untouched.
+$HomeMappedRelocationVars = @(
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "COPILOT_HOME",
+    "GEMINI_CLI_HOME",
+    "GROK_HOME",
+    "KIMI_CODE_HOME",
+    "KIRO_HOME",
+    "HERMES_HOME",
+    "PRIME_AGENT_CODING_AGENT_DIR",
+    "CLINE_MCP_SETTINGS_PATH",
+    "PI_CODING_AGENT_DIR"
+)
+
 foreach ($Name in @(
     "AI_MEMORY_SERVER_URL",
     "AI_MEMORY_AUTH_TOKEN",
@@ -327,6 +451,13 @@ foreach ($Name in @(
     "KIMI_CODE_HOME",
     "KIRO_HOME",
     "HERMES_HOME",
+    "HERMES_DATA_DIR_SUFFIX",
+    "PRIME_AGENT_CODING_AGENT_DIR",
+    "CLINE_MCP_SETTINGS_PATH",
+    "OMP_PROFILE",
+    "PI_PROFILE",
+    "PI_CODING_AGENT_DIR",
+    "PI_CONFIG_DIR",
     "CLAUDE_CODE_SESSION_ID",
     "MUSE_SESSION_ID",
     "ANTHROPIC_API_KEY",
@@ -344,7 +475,46 @@ foreach ($Name in @(
     "OPENCODE_API_KEY",
     "RUST_LOG"
 )) {
-    if (-not [string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable($Name))) {
+    $Value = [Environment]::GetEnvironmentVariable($Name)
+    if (-not [string]::IsNullOrEmpty($Value)) {
+        $TrimmedValue = $Value.Trim()
+        if ($Name -in $HomeMappedRelocationVars -and
+            -not [string]::IsNullOrEmpty($TrimmedValue) -and
+            $TrimmedValue -cne "/host-home" -and
+            -not $TrimmedValue.StartsWith("/host-home/") -and
+            ($HomeRoot.StartsWith("/") -or -not $TrimmedValue.StartsWith("/"))) {
+            $NormalizedReloc = if ([IO.Path]::DirectorySeparatorChar -eq '\') {
+                $TrimmedValue -replace '/', '\'
+            } else {
+                $TrimmedValue
+            }
+            if ($NormalizedReloc -match '^[A-Za-z]:[\\/]' -or
+                ($HomeRoot.StartsWith("/") -and $NormalizedReloc.StartsWith("/"))) {
+                try {
+                    $NormalizedReloc = [IO.Path]::GetFullPath($NormalizedReloc)
+                } catch {
+                    # Leave unparseable paths untouched.
+                }
+            }
+            while ($NormalizedReloc.Length -gt $HomeRoot.Length -and
+                ($NormalizedReloc.EndsWith("/") -or $NormalizedReloc.EndsWith("\"))) {
+                $NormalizedReloc = $NormalizedReloc.Substring(0, $NormalizedReloc.Length - 1)
+            }
+            $RelocComparison = if ([IO.Path]::DirectorySeparatorChar -eq '\') {
+                [StringComparison]::OrdinalIgnoreCase
+            } else {
+                [StringComparison]::Ordinal
+            }
+            if ($NormalizedReloc.Equals($HomeRoot, $RelocComparison)) {
+                $DockerArgs += @("-e", "$Name=/host-home")
+                continue
+            }
+            if ($NormalizedReloc.StartsWith($HomePrefix, $RelocComparison)) {
+                $RelocSuffix = $NormalizedReloc.Substring($HomeRoot.Length) -replace '\\', '/'
+                $DockerArgs += @("-e", "$Name=/host-home$RelocSuffix")
+                continue
+            }
+        }
         $DockerArgs += @("-e", $Name)
     }
 }
@@ -353,7 +523,7 @@ foreach ($Name in @(
 # one of these to the empty string to deliberately clear a
 # config.toml-configured prefix without editing the file (see
 # Config::load's figment overlay), and a present-but-empty value must reach
-# the container for that to work — `IsNullOrEmpty` above would drop it,
+# the container for that to work -- `IsNullOrEmpty` above would drop it,
 # making the wrapper indistinguishable from the variable never having been
 # set at all. `GetEnvironmentVariable` returns `$null` only when the
 # variable is truly unset, and `""` when it is set-but-empty, so a `-ne
@@ -393,8 +563,233 @@ if (-not $RendersHostConfig -and
     $DockerArgs += @("-e", "AI_MEMORY_SERVER_URL=http://host.docker.internal:49374")
 }
 
+$ForwardedArgs = @($CommandArgs)
+$ArchiveMountArgs = @()
+$ExpectedHostArchive = $null
+$SubcommandIndex = Get-WrapperSubcommandIndex $ForwardedArgs
+$ResolvedSubcommand = if ($SubcommandIndex -ge 0) { $ForwardedArgs[$SubcommandIndex] } else { "" }
+$ArchiveMode = if ($ResolvedSubcommand -in @("backup", "backup-agents", "export-okf")) {
+    "write"
+} elseif ($ResolvedSubcommand -in @("restore", "restore-agents")) {
+    "read"
+} else {
+    ""
+}
+if (-not [string]::IsNullOrEmpty($ArchiveMode)) {
+    $ArchiveOptFound = $false
+    $ArchiveArgIndex = -1
+    $ArchiveRewritePrefix = ""
+    $ArchiveRawPath = ""
+    $ArchiveSkipRewrite = $false
+    $ArchiveDryRun = $false
+    $ScanIndex = $SubcommandIndex + 1
+    while ($ScanIndex -lt $ForwardedArgs.Count) {
+        $ScanArg = $ForwardedArgs[$ScanIndex]
+        if ($ScanArg -ceq "--") {
+            break
+        }
+        if ($ScanArg -ceq "-h" -or $ScanArg -ceq "--help" -or
+            $ScanArg -ceq "-V" -or $ScanArg -ceq "--version") {
+            $ArchiveSkipRewrite = $true
+            $ScanIndex += 1
+            continue
+        }
+        if ($ScanArg -ceq "--dry-run") {
+            if ($ResolvedSubcommand -ceq "backup-agents") {
+                $ArchiveDryRun = $true
+            }
+            $ScanIndex += 1
+            continue
+        }
+        if ($ScanArg -in @("--language", "--data-dir", "--config", "--agents", "--scope", "--workspace", "--project")) {
+            $ScanIndex += 2
+            continue
+        }
+        if ($ArchiveMode -ceq "write" -and ($ScanArg -ceq "--to" -or $ScanArg -ceq "-o")) {
+            if ($ScanIndex + 1 -lt $ForwardedArgs.Count) {
+                $ArchiveOptFound = $true
+                $ArchiveArgIndex = $ScanIndex + 1
+                $ArchiveRewritePrefix = ""
+                $ArchiveRawPath = $ForwardedArgs[$ScanIndex + 1]
+                $ScanIndex += 2
+                continue
+            }
+            $ArchiveOptFound = $false
+            break
+        }
+        if ($ArchiveMode -ceq "write" -and $ScanArg -clike "--to=*") {
+            $ArchiveOptFound = $true
+            $ArchiveArgIndex = $ScanIndex
+            $ArchiveRewritePrefix = "--to="
+            $ArchiveRawPath = $ScanArg.Substring(5)
+            $ScanIndex += 1
+            continue
+        }
+        if ($ArchiveMode -ceq "write" -and $ScanArg -clike "-o=*") {
+            $ArchiveOptFound = $true
+            $ArchiveArgIndex = $ScanIndex
+            $ArchiveRewritePrefix = "-o="
+            $ArchiveRawPath = $ScanArg.Substring(3)
+            $ScanIndex += 1
+            continue
+        }
+        if ($ArchiveMode -ceq "read" -and ($ScanArg -ceq "--from" -or $ScanArg -ceq "-i")) {
+            if ($ScanIndex + 1 -lt $ForwardedArgs.Count) {
+                $ArchiveOptFound = $true
+                $ArchiveArgIndex = $ScanIndex + 1
+                $ArchiveRewritePrefix = ""
+                $ArchiveRawPath = $ForwardedArgs[$ScanIndex + 1]
+                $ScanIndex += 2
+                continue
+            }
+            $ArchiveOptFound = $false
+            break
+        }
+        if ($ArchiveMode -ceq "read" -and $ScanArg -clike "--from=*") {
+            $ArchiveOptFound = $true
+            $ArchiveArgIndex = $ScanIndex
+            $ArchiveRewritePrefix = "--from="
+            $ArchiveRawPath = $ScanArg.Substring(7)
+            $ScanIndex += 1
+            continue
+        }
+        if ($ArchiveMode -ceq "read" -and $ScanArg -clike "-i=*") {
+            $ArchiveOptFound = $true
+            $ArchiveArgIndex = $ScanIndex
+            $ArchiveRewritePrefix = "-i="
+            $ArchiveRawPath = $ScanArg.Substring(3)
+            $ScanIndex += 1
+            continue
+        }
+        if (-not $ScanArg.StartsWith("--")) {
+            if ($ArchiveMode -ceq "write" -and $ScanArg.Length -gt 2 -and $ScanArg.StartsWith("-o")) {
+                $ArchiveOptFound = $true
+                $ArchiveArgIndex = $ScanIndex
+                $ArchiveRewritePrefix = "-o"
+                $ArchiveRawPath = $ScanArg.Substring(2)
+                $ScanIndex += 1
+                continue
+            }
+            if ($ArchiveMode -ceq "read" -and $ScanArg.Length -gt 2 -and $ScanArg.StartsWith("-i")) {
+                $ArchiveOptFound = $true
+                $ArchiveArgIndex = $ScanIndex
+                $ArchiveRewritePrefix = "-i"
+                $ArchiveRawPath = $ScanArg.Substring(2)
+                $ScanIndex += 1
+                continue
+            }
+        }
+        $ScanIndex += 1
+    }
+
+    if ($ArchiveOptFound -and -not $ArchiveSkipRewrite) {
+        if ([string]::IsNullOrEmpty($ArchiveRawPath)) {
+            [Console]::Error.WriteLine("ai-memory: archive path must not be empty")
+            exit 1
+        }
+        $IsDataContainerPath = ($ArchiveRawPath -ceq "/data" -or $ArchiveRawPath.StartsWith("/data/")) -and
+            ("/$ArchiveRawPath/" -notlike "*/../*")
+        if (-not $IsDataContainerPath) {
+            if ($ArchiveRawPath.EndsWith("/") -or $ArchiveRawPath.EndsWith("\")) {
+                [Console]::Error.WriteLine("ai-memory: archive target must be a file path, not a directory: $ArchiveRawPath")
+                exit 1
+            }
+            $CombinedArchivePath = [IO.Path]::Combine($WorkPath, $ArchiveRawPath)
+            try {
+                $FullArchivePath = [IO.Path]::GetFullPath($CombinedArchivePath)
+            } catch {
+                [Console]::Error.WriteLine("ai-memory: invalid archive path: $ArchiveRawPath")
+                exit 1
+            }
+            $ArchiveBasename = Split-Path -Leaf $FullArchivePath
+            $ArchiveParent = Split-Path -Parent $FullArchivePath
+            if ([string]::IsNullOrEmpty($ArchiveBasename) -or
+                $ArchiveBasename -ceq "." -or
+                $ArchiveBasename -ceq "..") {
+                [Console]::Error.WriteLine("ai-memory: archive target must name a file, not '$ArchiveRawPath'")
+                exit 1
+            }
+            if (Test-Path -LiteralPath $FullArchivePath -PathType Container) {
+                [Console]::Error.WriteLine("ai-memory: archive target is an existing directory: $ArchiveRawPath")
+                exit 1
+            }
+            $ArchiveParentExists = -not [string]::IsNullOrEmpty($ArchiveParent) -and
+                (Test-Path -LiteralPath $ArchiveParent -PathType Container)
+            if (-not $ArchiveParentExists -and -not $ArchiveDryRun) {
+                [Console]::Error.WriteLine("ai-memory: archive parent directory does not exist on the host: $ArchiveParent")
+                exit 1
+            }
+            if ($ArchiveParentExists) {
+                $HostArchiveDir = (Resolve-Path -LiteralPath $ArchiveParent).Path
+                $HostArchiveRoot = [IO.Path]::GetPathRoot($HostArchiveDir)
+                if ($HostArchiveDir -ceq "/" -or
+                    (-not [string]::IsNullOrEmpty($HostArchiveRoot) -and
+                        $HostArchiveDir.Equals($HostArchiveRoot, [StringComparison]::OrdinalIgnoreCase))) {
+                    [Console]::Error.WriteLine("ai-memory: refusing to bind-mount filesystem root '$HostArchiveDir' for archive path '$ArchiveRawPath'")
+                    exit 1
+                }
+                # Reuse the existing /work or /host-home mount when possible.
+                # Relative paths resolve from /work. Absolute home paths need the
+                # container's /host-home prefix. A `..` segment mounts explicitly.
+                $CanonWorkDir = (Resolve-Path -LiteralPath $WorkPath).Path.TrimEnd([char[]]@('/', '\'))
+                $RawHomePrefix = $HOME.TrimEnd([char[]]@('/', '\')) + [IO.Path]::DirectorySeparatorChar
+                $NeedsArchiveMount = $true
+                if ("/$ArchiveRawPath/" -notlike "*/../*" -and "/$ArchiveRawPath/" -notlike "*\..\*") {
+                    if ($ArchiveRawPath.StartsWith($RawHomePrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                        if ($HostArchiveDir.Equals($HomeRoot, [StringComparison]::OrdinalIgnoreCase) -or
+                            $HostArchiveDir.StartsWith($HomePrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                            $NeedsArchiveMount = $false
+                            $ArchiveHomeSuffix = $HostArchiveDir.Substring($HomeRoot.Length) -replace '\\', '/'
+                            $ForwardedArgs[$ArchiveArgIndex] = "${ArchiveRewritePrefix}/host-home${ArchiveHomeSuffix}/${ArchiveBasename}"
+                        }
+                    } elseif (-not [IO.Path]::IsPathRooted($ArchiveRawPath)) {
+                        $CanonWorkPrefix = $CanonWorkDir + [IO.Path]::DirectorySeparatorChar
+                        if ($HostArchiveDir.Equals($CanonWorkDir, [StringComparison]::OrdinalIgnoreCase) -or
+                            $HostArchiveDir.StartsWith($CanonWorkPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                            $NeedsArchiveMount = $false
+                        }
+                    }
+                }
+                if ($NeedsArchiveMount) {
+                    if ($ArchiveMode -ceq "read") {
+                        $ArchiveMountArgs = @("-v", "${HostArchiveDir}:/host-archive:ro")
+                    } else {
+                        $ArchiveMountArgs = @("-v", "${HostArchiveDir}:/host-archive")
+                    }
+                    $ForwardedArgs[$ArchiveArgIndex] = "${ArchiveRewritePrefix}/host-archive/${ArchiveBasename}"
+                }
+                if ($ArchiveMode -ceq "write" -and -not $ArchiveDryRun) {
+                    $ExpectedHostArchive = Join-Path $HostArchiveDir $ArchiveBasename
+                }
+            }
+        }
+    }
+}
+
+$DockerArgs += $ArchiveMountArgs
+# Older images ignore this opt-in and still get the host file check.
+$ReportEmptyBackup = $ResolvedSubcommand -ceq "backup-agents" -and
+    -not [string]::IsNullOrEmpty($ExpectedHostArchive)
+if ($ReportEmptyBackup) {
+    $DockerArgs += @("-e", "AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS=1")
+}
 $DockerArgs += $Image
-$DockerArgs += $CommandArgs
+$DockerArgs += $ForwardedArgs
 
 & $Docker @DockerArgs
-exit $LASTEXITCODE
+$DockerExitCode = $LASTEXITCODE
+# See WRAPPER_EMPTY_BACKUP_STATUS in backup_agents.rs.
+if ($ReportEmptyBackup -and $DockerExitCode -eq 42) {
+    exit 0
+}
+if ($DockerExitCode -ne 0) {
+    exit $DockerExitCode
+}
+if (-not [string]::IsNullOrEmpty($ExpectedHostArchive)) {
+    if (-not (Test-Path -LiteralPath $ExpectedHostArchive -PathType Leaf) -or
+        (Get-Item -LiteralPath $ExpectedHostArchive).Length -le 0) {
+        [Console]::Error.WriteLine("ai-memory: container exited successfully, but host archive was not created or is empty: $ExpectedHostArchive (check Docker file-sharing settings or remote DOCKER_HOST)")
+        exit 1
+    }
+}
+exit 0

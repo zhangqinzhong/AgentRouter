@@ -98,6 +98,7 @@ impl McpClient {
         let mut url =
             Url::parse(server).map_err(|e| anyhow!("invalid --server {server:?}: {e}"))?;
         url.set_path("/mcp");
+        let token = token.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
         // Never follow a redirect: a 307/308 would replay the bearer POST,
         // page body included, to the `Location` origin (#1932).
         let http = reqwest::Client::builder()
@@ -114,21 +115,28 @@ impl McpClient {
         })
     }
 
-    /// Refuse a server that predates conditional writes. It would accept
-    /// `expected_page_id` as an unknown argument and ignore it, turning every
-    /// guarded write into an unconditional one.
-    pub async fn ensure_conditional_writes(&self) -> Result<()> {
+    /// Check the tools and precondition arguments needed by the sync plan
+    /// before sending any mutations.
+    pub async fn ensure_conditional_tools(&self, required: &[(&str, &str)]) -> Result<()> {
         let result = self.request("tools/list", json!({})).await?;
-        let supported = result
+        let tools = result
             .get("tools")
             .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .find(|tool| tool.get("name").and_then(Value::as_str) == Some("memory_write_page"))
-            .and_then(|tool| tool.pointer("/inputSchema/properties/expected_page_id"))
-            .is_some();
-        if !supported {
-            bail!(server_too_old());
+            .ok_or_else(|| anyhow!("MCP tools/list response is missing the tool list"))?;
+        for &(name, argument) in required {
+            let Some(tool) = tools
+                .iter()
+                .find(|tool| tool.get("name").and_then(Value::as_str) == Some(name))
+            else {
+                bail!("{name} is unavailable on this server; check the MCP tool profile");
+            };
+            if tool
+                .pointer("/inputSchema/properties")
+                .and_then(|properties| properties.get(argument))
+                .is_none()
+            {
+                bail!("{}; {name} does not advertise {argument}", server_too_old());
+            }
         }
         Ok(())
     }
@@ -414,5 +422,15 @@ mod tests {
         let shown = preview(&hostile);
         assert!(!shown.contains('\u{1b}'));
         assert_eq!(shown.chars().count(), ERROR_PREVIEW);
+    }
+
+    #[test]
+    fn empty_or_whitespace_token_is_dropped_and_non_empty_token_is_trimmed() {
+        for blank in [None, Some(String::new()), Some("  \t\n ".into())] {
+            let client = McpClient::new("http://127.0.0.1:49374", blank).unwrap();
+            assert!(client.token.is_none());
+        }
+        let client = McpClient::new("http://127.0.0.1:49374", Some("  tok  ".into())).unwrap();
+        assert_eq!(client.token.as_deref(), Some("tok"));
     }
 }

@@ -197,9 +197,24 @@ pub struct EmbeddingWrite {
 ///
 /// Returns the id of the page row that should now be considered current.
 pub fn upsert_page(conn: &mut Connection, page: &NewPage) -> StoreResult<PageId> {
+    upsert_page_with_lineage_mode(conn, page, false)
+}
+
+/// [`upsert_page`], capping any explicit `page.trust_class` against the path's
+/// prior live, tombstoned, or deleted version so an unattributed MCP overwrite
+/// or delete-then-recreate cannot escalate provenance.
+pub fn upsert_page_non_escalating(conn: &mut Connection, page: &NewPage) -> StoreResult<PageId> {
+    upsert_page_with_lineage_mode(conn, page, true)
+}
+
+fn upsert_page_with_lineage_mode(
+    conn: &mut Connection,
+    page: &NewPage,
+    cap_to_prior_lineage: bool,
+) -> StoreResult<PageId> {
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
-    let result_id = upsert_page_in_tx(&tx, page, now)?;
+    let result_id = upsert_page_in_tx(&tx, page, now, cap_to_prior_lineage)?;
     tx.commit()?;
     Ok(result_id)
 }
@@ -218,7 +233,39 @@ pub fn upsert_page_from_disk(conn: &mut Connection, page: &NewPage) -> StoreResu
         &page.path,
         &page.frontmatter_json,
     )?;
-    let id = upsert_page_in_tx(&tx, page, now)?;
+    let id = upsert_page_in_tx(&tx, page, now, false)?;
+    tx.commit()?;
+    Ok(id)
+}
+
+/// Restore a page from a git checkpoint, resolving its bounded `trust_class`
+/// and checking session-purge tombstones inside the same writer transaction
+/// (#2600).
+pub fn upsert_restored_checkpoint_from_disk(
+    conn: &mut Connection,
+    page: &NewPage,
+    checkpoint_frontmatter: &serde_json::Value,
+) -> StoreResult<PageId> {
+    let now = Timestamp::now().as_microsecond();
+    let tx = conn.transaction()?;
+    check_page_restore_allowed(
+        &tx,
+        page.workspace_id,
+        page.project_id,
+        &page.path,
+        checkpoint_frontmatter,
+    )?;
+    let resolved_trust = resolve_checkpoint_trust_class(
+        &tx,
+        page.workspace_id,
+        page.project_id,
+        &page.path,
+        checkpoint_frontmatter,
+        &page.body,
+    )?;
+    let mut restored = page.clone();
+    restored.trust_class = Some(resolved_trust);
+    let id = upsert_page_in_tx(&tx, &restored, now, false)?;
     tx.commit()?;
     Ok(id)
 }
@@ -309,6 +356,25 @@ pub fn upsert_page_if(
     page: &NewPage,
     precondition: PagePrecondition,
 ) -> StoreResult<ConditionalUpsert> {
+    upsert_page_if_with_lineage_mode(conn, page, precondition, false)
+}
+
+/// [`upsert_page_if`], capping any explicit `page.trust_class` against the
+/// path's prior live, tombstoned, or deleted version.
+pub fn upsert_page_if_non_escalating(
+    conn: &mut Connection,
+    page: &NewPage,
+    precondition: PagePrecondition,
+) -> StoreResult<ConditionalUpsert> {
+    upsert_page_if_with_lineage_mode(conn, page, precondition, true)
+}
+
+fn upsert_page_if_with_lineage_mode(
+    conn: &mut Connection,
+    page: &NewPage,
+    precondition: PagePrecondition,
+    cap_to_prior_lineage: bool,
+) -> StoreResult<ConditionalUpsert> {
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
     let current = latest_page_id_in_tx(&tx, page)?;
@@ -319,9 +385,112 @@ pub fn upsert_page_if(
     if !holds {
         return Ok(ConditionalUpsert::Mismatch { current });
     }
-    let id = upsert_page_in_tx(&tx, page, now)?;
+    let id = upsert_page_in_tx(&tx, page, now, cap_to_prior_lineage)?;
     tx.commit()?;
     Ok(ConditionalUpsert::Upserted(id))
+}
+
+/// Common selection and stamp predicates for a backfill candidate (`s`).
+pub(crate) const BACKFILL_SCOPE_AND_JOB_AVAILABLE: &str = "
+    NOT EXISTS (
+        SELECT 1 FROM purged_scopes t WHERE t.workspace_id = s.workspace_id
+          AND (t.project_id = s.project_id OR t.project_id = zeroblob(16))
+    )
+    AND NOT EXISTS (
+        SELECT 1 FROM session_consolidation_jobs j WHERE j.session_id = s.id
+          AND j.state IN ('pending', 'running')
+    )";
+
+/// Conditionally materialize the page, then stamp its session in one
+/// transaction. If the session CAS loses, the page and index changes roll
+/// back with it. Without a new page, only the selected live agent page can
+/// be attached.
+pub(crate) fn backfill_session_summary(
+    conn: &mut Connection,
+    candidate: &crate::SessionSummaryBackfillCandidate,
+    page: Option<&NewPage>,
+) -> StoreResult<ConditionalUpsert> {
+    let workspace = candidate.workspace_id.as_bytes();
+    let project = candidate.project_id.as_bytes();
+    let session = candidate.session_id.as_bytes();
+    let session_text = candidate.session_id.to_string();
+    let path = format!("sessions/{session_text}.md");
+    let tx = conn.transaction()?;
+    let scope_exists = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM projects WHERE workspace_id = ?1 AND id = ?2)",
+        params![workspace, project],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !scope_exists {
+        return Ok(ConditionalUpsert::Mismatch { current: None });
+    }
+    let current: Option<(Vec<u8>, Option<String>, bool)> = tx
+        .query_row(
+            "SELECT id, CAST(json_extract(frontmatter_json, '$.session_id') AS TEXT),
+                    COALESCE(json_extract(frontmatter_json, '$.consolidated_by') = 'agent', 0)
+             FROM pages
+             WHERE workspace_id = ?1 AND project_id = ?2 AND path = ?3 AND is_latest = 1",
+            params![workspace, project, path],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let current_id = current
+        .as_ref()
+        .map(|(id, _, _)| PageId::from_slice(id))
+        .transpose()?;
+    let mismatch = ConditionalUpsert::Mismatch {
+        current: current_id,
+    };
+    if !candidate.substantive
+        || current_id != candidate.seen_page_id
+        || current
+            .as_ref()
+            .and_then(|(_, owner, _)| owner.as_deref())
+            .is_some_and(|owner| owner != session_text)
+    {
+        return Ok(mismatch);
+    }
+    let page_id = match page {
+        Some(page)
+            if page.workspace_id == candidate.workspace_id
+                && page.project_id == candidate.project_id
+                && page.path.as_str() == path
+                && page.frontmatter_json["session_id"].as_str() == Some(session_text.as_str()) =>
+        {
+            upsert_page_in_tx(&tx, page, Timestamp::now().as_microsecond(), false)?
+        }
+        None if let Some(id) = current_id
+            && current.as_ref().is_some_and(|(_, _, by_agent)| *by_agent) =>
+        {
+            id
+        }
+        _ => return Ok(mismatch),
+    };
+
+    let sql = format!(
+        "UPDATE sessions AS s SET summary_page_id = ?1, ended_observation_count = ?2
+         WHERE s.id = ?3 AND s.workspace_id = ?4 AND s.project_id = ?5
+           AND s.ended_at = ?6 AND s.summary_page_id IS NULL
+           AND (SELECT COUNT(*) FROM observations WHERE session_id = s.id) = ?2
+           AND NOT EXISTS (SELECT 1 FROM purged_sessions WHERE session_id = s.id)
+           AND {BACKFILL_SCOPE_AND_JOB_AVAILABLE}"
+    );
+    let changed = tx.execute(
+        &sql,
+        params![
+            page_id.as_bytes(),
+            candidate.observation_count,
+            session,
+            workspace,
+            project,
+            candidate.ended_at
+        ],
+    )?;
+    if changed == 0 {
+        return Ok(mismatch);
+    }
+    tx.commit()?;
+    Ok(ConditionalUpsert::Upserted(page_id))
 }
 
 /// Upsert a batch only when every page precondition holds in the batch's
@@ -329,6 +498,23 @@ pub fn upsert_page_if(
 pub fn upsert_pages_batch_if(
     conn: &mut Connection,
     pages: &[(NewPage, PagePrecondition)],
+) -> StoreResult<ConditionalBatchUpsert> {
+    upsert_pages_batch_if_with_lineage_mode(conn, pages, false)
+}
+
+/// [`upsert_pages_batch_if`], capping each entry's explicit `trust_class`
+/// against its path's prior live, tombstoned, or deleted version.
+pub fn upsert_pages_batch_if_non_escalating(
+    conn: &mut Connection,
+    pages: &[(NewPage, PagePrecondition)],
+) -> StoreResult<ConditionalBatchUpsert> {
+    upsert_pages_batch_if_with_lineage_mode(conn, pages, true)
+}
+
+fn upsert_pages_batch_if_with_lineage_mode(
+    conn: &mut Connection,
+    pages: &[(NewPage, PagePrecondition)],
+    cap_to_prior_lineage: bool,
 ) -> StoreResult<ConditionalBatchUpsert> {
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
@@ -344,7 +530,7 @@ pub fn upsert_pages_batch_if(
     }
     let mut ids = Vec::with_capacity(pages.len());
     for (page, _) in pages {
-        ids.push(upsert_page_in_tx(&tx, page, now)?);
+        ids.push(upsert_page_in_tx(&tx, page, now, cap_to_prior_lineage)?);
     }
     tx.commit()?;
     Ok(ConditionalBatchUpsert::Upserted(ids))
@@ -1111,8 +1297,8 @@ fn insert_project_with_identity(
 /// Delete "hollow" project rows: zero pages (any version), zero sessions,
 /// zero observations, zero handoffs, zero managed workstreams, zero sent or
 /// received agent messages (including claimed/cancelled history), zero
-/// auto-improve runs/proposals/rejections, zero purge tombstones, and older
-/// than `min_age_days`.
+/// retrieval history, zero auto-improve runs/proposals/rejections, zero
+/// purge tombstones, and older than `min_age_days`.
 /// (The per-project scheduler-state row is bookkeeping created for every
 /// project and does not count as data.) These are pure bookkeeping noise left
 /// behind by probes, renames, and failed first events — nothing exists to lose,
@@ -1128,9 +1314,9 @@ pub fn sweep_hollow_projects(conn: &mut Connection, min_age_days: u32) -> StoreR
     let cutoff =
         Timestamp::now().as_microsecond() - i64::from(min_age_days) * 24 * 60 * 60 * 1_000_000;
     let tx = conn.transaction()?;
-    // Both message endpoints are NOT NULL. Build their project-id set once
-    // per statement: the pending-only mailbox indexes cannot cover retained
-    // claimed/cancelled history for a correlated lookup per project.
+    // Message endpoints and retrieval-history project IDs are NOT NULL.
+    // Build their project-id set once per statement to include retained
+    // history without scanning it for each project.
     let names: Vec<String> = {
         let mut stmt = tx.prepare(
             "SELECT name FROM projects
@@ -1146,6 +1332,7 @@ pub fn sweep_hollow_projects(conn: &mut Connection, min_age_days: u32) -> StoreR
                AND id NOT IN (
                    SELECT from_project_id FROM agent_messages
                    UNION SELECT to_project_id FROM agent_messages
+                   UNION SELECT project_id FROM retrieval_history
                )
                AND NOT EXISTS (SELECT 1 FROM auto_improve_runs      WHERE project_id = projects.id)
                AND NOT EXISTS (SELECT 1 FROM auto_improve_proposals WHERE project_id = projects.id)
@@ -1172,6 +1359,7 @@ pub fn sweep_hollow_projects(conn: &mut Connection, min_age_days: u32) -> StoreR
                AND id NOT IN (
                    SELECT from_project_id FROM agent_messages
                    UNION SELECT to_project_id FROM agent_messages
+                   UNION SELECT project_id FROM retrieval_history
                )
                AND NOT EXISTS (SELECT 1 FROM auto_improve_runs      WHERE project_id = projects.id)
                AND NOT EXISTS (SELECT 1 FROM auto_improve_proposals WHERE project_id = projects.id)
@@ -1466,7 +1654,7 @@ pub fn upsert_pages_batch(conn: &mut Connection, pages: &[NewPage]) -> StoreResu
     let tx = conn.transaction()?;
     let mut out = Vec::with_capacity(pages.len());
     for page in pages {
-        let id = upsert_page_in_tx(&tx, page, now)?;
+        let id = upsert_page_in_tx(&tx, page, now, false)?;
         out.push(id);
     }
     tx.commit()?;
@@ -1502,7 +1690,7 @@ pub(crate) fn parse_trust_class_str(raw: &str) -> TrustClass {
 }
 
 #[cfg(test)]
-fn has_trust_class_column(conn: &Connection, table: &str) -> bool {
+pub(crate) fn has_trust_class_column(conn: &Connection, table: &str) -> bool {
     let sql = match table {
         "pages" => "SELECT 1 FROM pragma_table_info('pages') WHERE name = 'trust_class' LIMIT 1",
         "observations" => {
@@ -1518,7 +1706,7 @@ fn has_trust_class_column(conn: &Connection, table: &str) -> bool {
 }
 
 #[cfg(not(test))]
-const fn has_trust_class_column(_conn: &Connection, _table: &str) -> bool {
+pub(crate) const fn has_trust_class_column(_conn: &Connection, _table: &str) -> bool {
     true
 }
 
@@ -2205,6 +2393,7 @@ pub(crate) fn upsert_page_in_tx(
     tx: &rusqlite::Transaction<'_>,
     page: &NewPage,
     now: i64,
+    cap_to_prior_lineage: bool,
 ) -> StoreResult<PageId> {
     let path_search = path_search_text(page.path.as_str());
     let body_sha256: [u8; 32] = {
@@ -2295,10 +2484,14 @@ pub(crate) fn upsert_page_in_tx(
             // page it reaffirmed (P2, docs/design-hindsight-borrowings.md
             // §3) — record the evidence against the still-current id.
             insert_evidence_in_tx(tx, &unchanged_id, page, now)?;
-            if has_trust_class
-                && let Some(sources_trust) = page_sources_trust_class_in_tx(tx, &unchanged_id)?
-            {
-                let folded = TrustClass::least_trusted(existing.trust_class, sources_trust);
+            if has_trust_class {
+                let mut folded = existing.trust_class;
+                if let Some(explicit) = page.trust_class {
+                    folded = TrustClass::least_trusted(folded, explicit);
+                }
+                if let Some(sources_trust) = page_sources_trust_class_in_tx(tx, &unchanged_id)? {
+                    folded = TrustClass::least_trusted(folded, sources_trust);
+                }
                 if folded != existing.trust_class {
                     tx.execute(
                         "UPDATE pages SET trust_class = ?1 WHERE id = ?2",
@@ -2313,8 +2506,17 @@ pub(crate) fn upsert_page_in_tx(
         // Citationless rewrites (`page.trust_class == None` and no
         // `page_sources`) inherit the superseded version's trust class so a
         // patch or automated rewrite cannot launder `tool_result` into
-        // `operator_authored` (#2164).
-        let initial_trust = page.trust_class.unwrap_or(existing.trust_class);
+        // `operator_authored` (#2164). Non-escalating writes also cap any
+        // explicit `page.trust_class` against the superseded version's class
+        // so an unattributed MCP full-page overwrite cannot escalate it.
+        let initial_trust = if cap_to_prior_lineage {
+            match page.trust_class {
+                Some(explicit) => TrustClass::least_trusted(explicit, existing.trust_class),
+                None => existing.trust_class,
+            }
+        } else {
+            page.trust_class.unwrap_or(existing.trust_class)
+        };
         // The page-grain ingestion window closes in the same statement,
         // same instant (issue #656, docs/design-page-ingestion-windows.md).
         tx.execute(
@@ -2395,9 +2597,13 @@ pub(crate) fn upsert_page_in_tx(
         insert_evidence_in_tx(tx, &new_id, page, now)?;
         if has_trust_class && let Some(sources_trust) = page_sources_trust_class_in_tx(tx, &new_id)?
         {
-            let final_trust = match page.trust_class {
-                Some(explicit) => TrustClass::least_trusted(sources_trust, explicit),
-                None => sources_trust,
+            let final_trust = if cap_to_prior_lineage {
+                TrustClass::least_trusted(sources_trust, initial_trust)
+            } else {
+                match page.trust_class {
+                    Some(explicit) => TrustClass::least_trusted(sources_trust, explicit),
+                    None => sources_trust,
+                }
             };
             if final_trust != initial_trust {
                 tx.execute(
@@ -2478,9 +2684,22 @@ pub(crate) fn upsert_page_in_tx(
     }
     let frontmatter_str = stamped_frontmatter(conformed, now)?;
     let new_id = PageId::new();
-    let initial_trust = page
-        .trust_class
-        .unwrap_or_else(|| tombstone_trust.unwrap_or(TrustClass::ModelGenerated));
+    let initial_trust = if cap_to_prior_lineage {
+        let prior_lineage_trust = match tombstone_trust {
+            Some(prior) => Some(prior),
+            None if has_trust_class => deleted_page_trust_at_path(tx, page)?,
+            None => None,
+        };
+        match (page.trust_class, prior_lineage_trust) {
+            (Some(explicit), Some(prior)) => TrustClass::least_trusted(explicit, prior),
+            (Some(explicit), None) => explicit,
+            (None, Some(prior)) => prior,
+            (None, None) => TrustClass::ModelGenerated,
+        }
+    } else {
+        page.trust_class
+            .unwrap_or_else(|| tombstone_trust.unwrap_or(TrustClass::ModelGenerated))
+    };
     if has_trust_class {
         tx.execute(
             "INSERT INTO pages \
@@ -2547,9 +2766,13 @@ pub(crate) fn upsert_page_in_tx(
     refresh_incoming_links_for_path(tx, page, &new_id)?;
     insert_evidence_in_tx(tx, &new_id, page, now)?;
     if has_trust_class && let Some(sources_trust) = page_sources_trust_class_in_tx(tx, &new_id)? {
-        let final_trust = match page.trust_class {
-            Some(explicit) => TrustClass::least_trusted(sources_trust, explicit),
-            None => sources_trust,
+        let final_trust = if cap_to_prior_lineage {
+            TrustClass::least_trusted(sources_trust, initial_trust)
+        } else {
+            match page.trust_class {
+                Some(explicit) => TrustClass::least_trusted(sources_trust, explicit),
+                None => sources_trust,
+            }
         };
         if final_trust != initial_trust {
             tx.execute(
@@ -2600,6 +2823,173 @@ fn most_recent_tombstone_at_path(
             |row| row.get::<_, Vec<u8>>(0),
         )
         .optional()?)
+}
+
+fn portable_key_lineage_digest(
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    path: &str,
+) -> String {
+    use std::fmt::Write as _;
+    let portable_key = ai_memory_core::portable_page_key(path);
+    let mut hasher = Sha256::new();
+    hasher.update(workspace_id.as_bytes());
+    hasher.update(project_id.as_bytes());
+    hasher.update(portable_key.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Least-trusted `trust_class` recorded across hard page deletions at
+/// `(workspace_id, project_id, path)` in `audit_log` (from [`delete_page`],
+/// [`delete_page_if_latest`], or [`hard_delete_decayed_page_chain`]), without
+/// storing plaintext page paths in `audit_log` (#2600).
+fn deleted_page_trust_at_coords(
+    conn: &Connection,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    path: &str,
+) -> StoreResult<Option<TrustClass>> {
+    let key_digest = portable_key_lineage_digest(workspace_id, project_id, path);
+    let mut stmt = conn.prepare_cached(
+        "SELECT json_extract(detail, '$.trust_class') \
+         FROM audit_log \
+         WHERE op IN ('delete_page', 'hard_delete_decayed') \
+           AND workspace_id = ?1 \
+           AND project_id = ?2 \
+           AND json_extract(detail, '$.portable_key_sha256') = ?3",
+    )?;
+    let rows = stmt.query_map(
+        params![workspace_id.as_bytes(), project_id.as_bytes(), key_digest,],
+        |row| row.get::<_, Option<String>>(0),
+    )?;
+    let mut classes = Vec::new();
+    for row in rows {
+        if let Some(raw) = row? {
+            classes.push(parse_trust_class_str(&raw));
+        }
+    }
+    Ok(TrustClass::least_trusted_of(classes))
+}
+
+/// Resolve the bounded [`TrustClass`] for a git checkpoint at
+/// `(workspace_id, project_id, path)` (#2600):
+///
+/// 1. Match surviving/superseded/tombstoned `pages` rows at that 3-tuple with
+///    the same `body_sha256` in specificity order:
+///    - exact `generated.at` + conformed `strip_generated_at` frontmatter;
+///    - conformed `strip_generated_at` frontmatter (e.g. hand-edited file
+///      without `generated.at` or pre-OKF checkpoint);
+///    - `body_sha256` match at `(workspace_id, project_id, path)` —
+///      taking [`TrustClass::least_trusted_of`] across rows in the winning tier.
+/// 2. When no `pages` row matches `body_sha256` (e.g. hard-deleted page or an
+///    unindexed raw git commit), return [`TrustClass::least_trusted_of`] over
+///    `[ModelGenerated] ∪ surviving_pages_trust_at_path ∪ deleted_audit_trust_at_path`,
+///    so a deleted `ToolResult` page stays `ToolResult` and an unknown or
+///    deleted `OperatorAuthored` checkpoint falls back to `ModelGenerated`
+///    (never minting `OperatorAuthored` without a surviving `OperatorAuthored`
+///    version row).
+pub(crate) fn resolve_checkpoint_trust_class(
+    conn: &Connection,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    path: &PagePath,
+    frontmatter: &serde_json::Value,
+    body: &str,
+) -> StoreResult<TrustClass> {
+    if !has_trust_class_column(conn, "pages") {
+        return Ok(TrustClass::ModelGenerated);
+    }
+    let body_sha256: [u8; 32] = {
+        let mut hasher = Sha256::new();
+        hasher.update(body.as_bytes());
+        hasher.finalize().into()
+    };
+    let checkpoint_at = ai_memory_core::okf::generated_at(frontmatter);
+    let mut conformed = frontmatter.clone();
+    ai_memory_core::okf::conform_frontmatter(path.as_str(), &mut conformed);
+    let stripped_fm = ai_memory_core::okf::strip_generated_at(&conformed);
+
+    let mut stmt = conn.prepare_cached(
+        "SELECT frontmatter_json, trust_class FROM pages \
+         WHERE workspace_id = ?1 AND project_id = ?2 AND path = ?3 AND body_sha256 = ?4",
+    )?;
+    let rows = stmt.query_map(
+        params![
+            workspace_id.as_bytes(),
+            project_id.as_bytes(),
+            path.as_str(),
+            body_sha256.as_slice(),
+        ],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    )?;
+
+    let mut tier1_exact = Vec::new();
+    let mut tier2_stripped = Vec::new();
+    let mut tier3_body = Vec::new();
+
+    for row in rows {
+        let (fm_str, tc_str) = row?;
+        let tc = parse_trust_class_str(&tc_str);
+        tier3_body.push(tc);
+
+        if let Ok(mut row_fm) = serde_json::from_str::<serde_json::Value>(&fm_str) {
+            let row_at = ai_memory_core::okf::generated_at(&row_fm).map(str::to_owned);
+            ai_memory_core::okf::conform_frontmatter(path.as_str(), &mut row_fm);
+            if ai_memory_core::okf::strip_generated_at(&row_fm) == stripped_fm {
+                tier2_stripped.push(tc);
+                if checkpoint_at.is_some() && row_at.as_deref() == checkpoint_at {
+                    tier1_exact.push(tc);
+                }
+            }
+        }
+    }
+
+    if let Some(tc) = TrustClass::least_trusted_of(tier1_exact) {
+        return Ok(tc);
+    }
+    if let Some(tc) = TrustClass::least_trusted_of(tier2_stripped) {
+        return Ok(tc);
+    }
+    if let Some(tc) = TrustClass::least_trusted_of(tier3_body) {
+        return Ok(tc);
+    }
+
+    let mut fallback = vec![TrustClass::ModelGenerated];
+    {
+        let mut surviving_stmt = conn.prepare_cached(
+            "SELECT trust_class FROM pages \
+             WHERE workspace_id = ?1 AND project_id = ?2 AND path = ?3",
+        )?;
+        let surviving = surviving_stmt.query_map(
+            params![
+                workspace_id.as_bytes(),
+                project_id.as_bytes(),
+                path.as_str(),
+            ],
+            |row| row.get::<_, String>(0),
+        )?;
+        for tc_str in surviving {
+            fallback.push(parse_trust_class_str(&tc_str?));
+        }
+    }
+    if let Some(deleted_tc) =
+        deleted_page_trust_at_coords(conn, workspace_id, project_id, path.as_str())?
+    {
+        fallback.push(deleted_tc);
+    }
+    Ok(TrustClass::least_trusted_of(fallback).unwrap_or(TrustClass::ModelGenerated))
+}
+
+fn deleted_page_trust_at_path(
+    tx: &rusqlite::Transaction<'_>,
+    page: &NewPage,
+) -> StoreResult<Option<TrustClass>> {
+    deleted_page_trust_at_coords(tx, page.workspace_id, page.project_id, page.path.as_str())
 }
 
 /// The live page this create would share a file with on a case-folding or
@@ -2913,10 +3303,11 @@ fn latest_page_id_for_link(
 /// project's outgoing edges follow it to `to_workspace`, and edges in either
 /// workspace that name the moved project gain or lose their target. Edges in
 /// any other workspace are unaffected, which is why the scan is bounded to
-/// these two. Explicit workspace-qualified edges (`to_workspace` set, which
-/// includes `_global`) and bare same-project edges (`to_project` NULL, repointed
-/// by page id as versions change) resolve the same before and after the move and
-/// are left untouched. An edge whose destination is absent in the resolved
+/// these two. Bare same-project edges (`to_project` NULL, repointed by page id as
+/// versions change) resolve the same before and after the move and are left
+/// untouched, as are workspace-qualified edges that do not name the moved
+/// project; those that do are handled by
+/// [`reresolve_workspace_qualified_links_to_moved_project_in_tx`]. An edge whose destination is absent in the resolved
 /// workspace becomes unresolved (`to_page_id` NULL), as a clean reindex would
 /// leave it.
 fn reresolve_project_only_links_after_move_in_tx(
@@ -2957,6 +3348,159 @@ fn reresolve_project_only_links_after_move_in_tx(
             relation: None,
         };
         let resolved = latest_page_id_for_link(tx, &source_workspace, &source_project, &link)?;
+        tx.execute(
+            "UPDATE links SET to_page_id = ?1 WHERE rowid = ?2",
+            params![resolved.as_ref().map(|id| &id.as_bytes()[..]), rowid],
+        )?;
+    }
+    Ok(())
+}
+
+/// Re-resolve every workspace-qualified link whose literal target names the
+/// moved project, under either its old or its new workspace name (#2692).
+///
+/// A move keeps the project's pages' stable `PageId`s, so a
+/// `[[<old-workspace>/<project>:path]]` edge keeps pointing at the moved page
+/// although its literal coordinates no longer name it, and a
+/// `[[<new-workspace>/<project>:path]]` edge written before the move stays
+/// unresolved. A clean reindex resolves by literal coordinates, so do the same
+/// here. Rows are selected by the link's target coordinates, never by the
+/// source page's workspace: an observer in any third workspace can name the
+/// moved project.
+fn reresolve_workspace_qualified_links_to_moved_project_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    project_id: &ProjectId,
+    from_workspace: &WorkspaceId,
+    to_workspace: &WorkspaceId,
+) -> StoreResult<()> {
+    let workspace_name = |id: &WorkspaceId| -> StoreResult<String> {
+        Ok(tx.query_row(
+            "SELECT name FROM workspaces WHERE id = ?1",
+            params![id.as_bytes()],
+            |row| row.get(0),
+        )?)
+    };
+    let from_name = workspace_name(from_workspace)?;
+    let to_name = workspace_name(to_workspace)?;
+    let project_name: String = tx.query_row(
+        "SELECT name FROM projects WHERE id = ?1",
+        params![project_id.as_bytes()],
+        |row| row.get(0),
+    )?;
+
+    let mut stmt = tx.prepare(
+        "SELECT l.rowid, p.workspace_id, p.project_id, l.to_workspace, l.to_path \
+         FROM links l \
+         JOIN pages p ON p.id = l.from_page_id \
+         WHERE l.to_project = ?1 AND l.to_workspace IN (?2, ?3)",
+    )?;
+    let rows = stmt
+        .query_map(params![project_name, from_name, to_name], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    for (rowid, ws_blob, proj_blob, to_workspace_name, to_path) in rows {
+        let source_workspace = WorkspaceId::from_slice(&ws_blob)?;
+        let source_project = ProjectId::from_slice(&proj_blob)?;
+        let link = LinkTarget {
+            workspace: Some(to_workspace_name),
+            project: Some(project_name.clone()),
+            path: PagePath::new(to_path)?,
+            relation: None,
+        };
+        let resolved = latest_page_id_for_link(tx, &source_workspace, &source_project, &link)?;
+        tx.execute(
+            "UPDATE links SET to_page_id = ?1 WHERE rowid = ?2",
+            params![resolved.as_ref().map(|id| &id.as_bytes()[..]), rowid],
+        )?;
+    }
+    Ok(())
+}
+
+/// Re-resolve every link whose literal target a project merge changes, so the
+/// live graph matches a clean reindex of the merged Markdown (#2727).
+///
+/// The merge re-stamps the source's pages into the target and keeps their
+/// `PageId`s, so no edge is rewritten on its own. A bare edge on a page now in
+/// the target resolves against both halves, so a link from one half to a path
+/// only the other held starts resolving. An edge naming the target reaches the
+/// paths the source brought, and one naming the source reaches nothing: the
+/// source has no pages left and is deleted next. Rows naming either project are
+/// selected by the link's target coordinates, never by the linking page's
+/// project, since any project can name them. A NULL-workspace edge resolves in
+/// the linking page's own workspace (the default one for a legacy
+/// `[[_global:path]]`), so those are re-resolved wherever they live; one in
+/// another workspace gets its unchanged target back.
+fn reresolve_links_after_merge_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    workspace_id: &WorkspaceId,
+    source_project: &ProjectId,
+    target_project: &ProjectId,
+) -> StoreResult<()> {
+    let workspace_name: String = tx.query_row(
+        "SELECT name FROM workspaces WHERE id = ?1",
+        params![workspace_id.as_bytes()],
+        |row| row.get(0),
+    )?;
+    let project_name = |id: &ProjectId| -> StoreResult<String> {
+        Ok(tx.query_row(
+            "SELECT name FROM projects WHERE id = ?1",
+            params![id.as_bytes()],
+            |row| row.get(0),
+        )?)
+    };
+    let source_name = project_name(source_project)?;
+    let target_name = project_name(target_project)?;
+
+    let mut stmt = tx.prepare(
+        "SELECT l.rowid, p.workspace_id, p.project_id, l.to_workspace, l.to_project, l.to_path \
+         FROM links l \
+         JOIN pages p ON p.id = l.from_page_id \
+         WHERE (l.to_project IS NULL AND p.workspace_id = ?1 AND p.project_id = ?2) \
+            OR (l.to_project IN (?3, ?4) \
+                AND (l.to_workspace IS NULL OR l.to_workspace = ?5))",
+    )?;
+    let rows = stmt
+        .query_map(
+            params![
+                workspace_id.as_bytes(),
+                target_project.as_bytes(),
+                source_name,
+                target_name,
+                workspace_name,
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    for (rowid, ws_blob, proj_blob, to_workspace, to_project, to_path) in rows {
+        let from_workspace = WorkspaceId::from_slice(&ws_blob)?;
+        let from_project = ProjectId::from_slice(&proj_blob)?;
+        let link = LinkTarget {
+            workspace: to_workspace,
+            project: to_project,
+            path: PagePath::new(to_path)?,
+            relation: None,
+        };
+        let resolved = latest_page_id_for_link(tx, &from_workspace, &from_project, &link)?;
         tx.execute(
             "UPDATE links SET to_page_id = ?1 WHERE rowid = ?2",
             params![resolved.as_ref().map(|id| &id.as_bytes()[..]), rowid],
@@ -5448,6 +5992,25 @@ fn delete_page_inner(
     {
         return Ok(false);
     }
+    let deleted_trust: Option<TrustClass> = if has_trust_class_column(&tx, "pages") {
+        let mut stmt = tx.prepare_cached(
+            "SELECT trust_class FROM pages \
+             WHERE workspace_id = ?1 AND project_id = ?2 AND path = ?3",
+        )?;
+        let classes = stmt
+            .query_map(
+                params![
+                    workspace_id.as_bytes(),
+                    project_id.as_bytes(),
+                    path.as_str()
+                ],
+                |row| row.get::<_, String>(0),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        TrustClass::least_trusted_of(classes.iter().map(|raw| parse_trust_class_str(raw)))
+    } else {
+        None
+    };
     let rows = tx.execute(
         "DELETE FROM pages WHERE workspace_id = ?1 AND project_id = ?2 AND path = ?3",
         params![
@@ -5469,7 +6032,19 @@ fn delete_page_inner(
     // Only audit a real deletion — a no-op delete (0 rows) writes nothing, so
     // the trail isn't polluted with idempotent misses.
     if rows > 0 {
-        audit(
+        let detail = match deleted_trust {
+            Some(tc) => serde_json::json!({
+                "portable_key_sha256": portable_key_lineage_digest(
+                    workspace_id,
+                    project_id,
+                    path.as_str(),
+                ),
+                "trust_class": tc.as_str(),
+            })
+            .to_string(),
+            None => "{}".to_owned(),
+        };
+        audit_with_detail(
             &tx,
             "delete_page",
             Some(workspace_id.as_bytes()),
@@ -5477,6 +6052,7 @@ fn delete_page_inner(
             page_id.as_ref(),
             author_id.as_ref().map(ai_memory_core::UserId::as_bytes),
             Timestamp::now().as_microsecond(),
+            &detail,
         )?;
     }
     tx.commit()?;
@@ -5517,6 +6093,44 @@ pub fn hard_delete_decayed_page_chain(
     if current_latest != expected_latest {
         return Ok(0);
     }
+    let decayed_trust: Option<TrustClass> = if has_trust_class_column(&tx, "pages") {
+        let mut stmt = tx.prepare_cached(
+            "WITH RECURSIVE decay_chain(id) AS ( \
+                 SELECT id FROM pages \
+                 WHERE id = ?1 \
+                   AND workspace_id = ?2 \
+                   AND project_id = ?3 \
+                   AND path = ?4 \
+                   AND is_latest = 0 \
+                   AND superseded_at IS NOT NULL \
+                   AND superseded_at <= ?5 \
+                 UNION \
+                 SELECT parent.id \
+                 FROM decay_chain c \
+                 JOIN pages child ON child.id = c.id \
+                 JOIN pages parent ON parent.id = child.supersedes \
+                 WHERE parent.workspace_id = ?2 \
+                   AND parent.project_id = ?3 \
+                   AND parent.path = ?4 \
+             ) \
+             SELECT trust_class FROM pages WHERE id IN (SELECT id FROM decay_chain)",
+        )?;
+        let classes = stmt
+            .query_map(
+                params![
+                    tombstone_id.as_bytes(),
+                    workspace_id.as_bytes(),
+                    project_id.as_bytes(),
+                    path.as_str(),
+                    cutoff_us,
+                ],
+                |row| row.get::<_, String>(0),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        TrustClass::least_trusted_of(classes.iter().map(|raw| parse_trust_class_str(raw)))
+    } else {
+        None
+    };
     let n = tx.execute(
         "WITH RECURSIVE decay_chain(id) AS ( \
              SELECT id FROM pages \
@@ -5554,7 +6168,19 @@ pub fn hard_delete_decayed_page_chain(
                )",
             params![workspace_id.as_bytes(), project_id.as_bytes()],
         )?;
-        audit(
+        let detail = match decayed_trust {
+            Some(tc) => serde_json::json!({
+                "portable_key_sha256": portable_key_lineage_digest(
+                    workspace_id,
+                    project_id,
+                    path.as_str(),
+                ),
+                "trust_class": tc.as_str(),
+            })
+            .to_string(),
+            None => "{}".to_owned(),
+        };
+        audit_with_detail(
             &tx,
             "hard_delete_decayed",
             Some(workspace_id.as_bytes()),
@@ -5562,6 +6188,7 @@ pub fn hard_delete_decayed_page_chain(
             Some(tombstone_id.as_bytes()),
             None,
             Timestamp::now().as_microsecond(),
+            &detail,
         )?;
     }
     tx.commit()?;
@@ -5586,19 +6213,20 @@ pub struct ObservationPruneOutcome {
 /// Eligibility shared, byte for byte, by the observation prune and its dry-run
 /// count (`ReaderPool::prunable_observation_count`), applied once per distinct
 /// candidate session as alias `s`, with `?1` and `?2` naming the project being
-/// pruned. `summary_page_id` names the heuristic page; a consolidation rewrite
-/// supersedes that row, so only the live head at its path says whether the
-/// distillation survives (decay eviction clears `is_latest`). That head has to
-/// be in the project being pruned: a session that crossed repositories holds
-/// rows in more than one, each project's page is built only from its own rows,
-/// and a page elsewhere says nothing about these. A queued job still needs its
-/// raw capture, and an ended session whose observation count advanced has
-/// resumed but not yet reached the next consolidation enqueue.
+/// pruned and `?4` carrying the current time. A consolidation rewrite can
+/// supersede the heuristic page named by `summary_page_id`, so eligibility
+/// depends on the current head at its path. TTL expiry hides the head before
+/// the sweep can remove it. For sessions that crossed repositories, each
+/// project's summary distills only that project's rows, so the head must live
+/// in the project being pruned. A queued job still needs its raw capture, and
+/// an ended session whose observation count advanced has resumed but not yet
+/// reached the next consolidation enqueue.
 pub(crate) const OBSERVATION_PRUNE_SESSION_GUARD_SQL: &str = "EXISTS ( \
     SELECT 1 FROM pages pointer \
     JOIN pages head ON head.path = pointer.path \
     WHERE pointer.id = s.summary_page_id \
       AND head.workspace_id = ?1 AND head.project_id = ?2 AND head.is_latest = 1 \
+      AND (head.expires_at IS NULL OR head.expires_at > ?4) \
 ) AND NOT EXISTS ( \
     SELECT 1 FROM session_consolidation_jobs j \
     WHERE j.session_id = s.id \
@@ -5607,6 +6235,27 @@ pub(crate) const OBSERVATION_PRUNE_SESSION_GUARD_SQL: &str = "EXISTS ( \
     SELECT COUNT(*) FROM observations current \
     WHERE current.session_id = s.id \
 )";
+
+/// Delete one bounded batch of tool references for old calls in closed sessions.
+/// Calls and session totals are retained.
+///
+/// # Errors
+/// Propagates SQLite errors.
+pub fn prune_token_call_tools(
+    conn: &mut Connection,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    cutoff_us: i64,
+    batch: usize,
+) -> StoreResult<usize> {
+    if batch == 0 {
+        return Ok(0);
+    }
+    let tx = conn.transaction()?;
+    let n = tx.execute("DELETE FROM token_call_tools WHERE (session_id, call_id, tool_id, relation) IN (SELECT t.session_id, t.call_id, t.tool_id, t.relation FROM sessions s JOIN token_calls c ON c.session_id=s.id JOIN token_call_tools t ON t.session_id=c.session_id AND t.call_id=c.call_id WHERE s.workspace_id=?1 AND s.project_id=?2 AND s.ended_at IS NOT NULL AND c.observed_at < ?3 LIMIT ?4)", params![workspace_id.as_bytes(), project_id.as_bytes(), cutoff_us, i64::try_from(batch).unwrap_or(i64::MAX)])?;
+    tx.commit()?;
+    Ok(n)
+}
 
 /// Permanently delete one bounded batch of raw observations belonging to
 /// sessions that were already distilled into a live summary page.
@@ -5617,8 +6266,8 @@ pub(crate) const OBSERVATION_PRUNE_SESSION_GUARD_SQL: &str = "EXISTS ( \
 /// predicate requires a live head, in this project, at the path
 /// `sessions.summary_page_id` — the marker [`end_session_row`] writes — names
 /// ([`OBSERVATION_PRUNE_SESSION_GUARD_SQL`] says why the pointer's own row is
-/// not enough, and why another project's page does not count). An evicted
-/// head means its session's raw capture is the last copy and must stay; a
+/// not enough, and why another project's page does not count). An expired or
+/// evicted head leaves the session's raw capture as its fallback. A
 /// page hard-deleted by the same sweep is excluded for free, because the
 /// `ON DELETE SET NULL` foreign key has already cleared the pointer. A session
 /// with no `sessions` row, or one that never ended, matches nothing and can
@@ -5683,7 +6332,7 @@ pub fn prune_consolidated_observations(
                    AND o.project_id = ?2 \
                    AND o.created_at < ?3 \
                  ORDER BY o.created_at \
-                 LIMIT ?4 \
+                 LIMIT ?5 \
              ) \
              RETURNING session_id",
         ))?;
@@ -5692,6 +6341,7 @@ pub fn prune_consolidated_observations(
                 workspace_id.as_bytes(),
                 project_id.as_bytes(),
                 cutoff_us,
+                crate::reader::now_us(),
                 u64::try_from(batch).unwrap_or(u64::MAX),
             ],
             |row| row.get::<_, Vec<u8>>(0),
@@ -7217,6 +7867,31 @@ fn rename_project_in_tx(
              (race with concurrent purge or delete)"
         ))),
         Ok(_) => {
+            // Scoped links resolve by the literal name, which changes here
+            // without changing any page IDs. Use the same scope for legacy
+            // NULL-workspace global links as for newly written global links.
+            tx.execute(
+                "UPDATE links SET to_page_id = ( \
+                    SELECT target.id FROM pages target \
+                    WHERE target.workspace_id = ?1 AND target.project_id = ?2 \
+                      AND target.path = links.to_path AND target.is_latest = 1 \
+                      AND links.to_project = ?4 \
+                 ) \
+                 WHERE to_project IN (?3, ?4) \
+                   AND COALESCE(to_workspace, CASE WHEN to_project = ?5 THEN ?6 ELSE ( \
+                       SELECT source_ws.name FROM pages source_page \
+                       JOIN workspaces source_ws ON source_ws.id = source_page.workspace_id \
+                       WHERE source_page.id = links.from_page_id \
+                   ) END) = (SELECT name FROM workspaces WHERE id = ?1)",
+                params![
+                    workspace_id.as_bytes(),
+                    project_id.as_bytes(),
+                    current,
+                    trimmed,
+                    ai_memory_core::GLOBAL_SCOPE_PROJECT,
+                    ai_memory_core::DEFAULT_WORKSPACE_NAME,
+                ],
+            )?;
             let detail = serde_json::json!({ "from": current, "to": trimmed }).to_string();
             audit_with_detail(
                 tx,
@@ -7241,10 +7916,9 @@ fn rename_project_in_tx(
 
 /// Rename a project within its workspace.
 ///
-/// Only the `name` column is updated — all pages, sessions, observations,
-/// and handoffs remain associated with the same `project_id`. No files
-/// move on disk (the wiki is flat: every page from every project lives
-/// under `wiki/`; only the `project_id` foreign key distinguishes them).
+/// Pages, sessions, observations, and handoffs remain associated with the
+/// same `project_id`. Re-resolve links that name either coordinate so the
+/// derived graph matches the unchanged Markdown after a clean reindex.
 ///
 /// # Errors
 /// - [`StoreError::InvalidProjectName`] when `new_name` is empty,
@@ -7676,6 +8350,21 @@ pub fn compact(conn: &mut Connection) -> StoreResult<CompactSummary> {
         bytes_before,
         bytes_after,
     })
+}
+
+/// Refresh SQLite planner statistics for any table whose row count grew or
+/// shrank substantially since its last analysis (`#2706`).
+///
+/// `0x10002` checks root-page size changes across every table (including tables
+/// only queried by `ReaderPool`, never by the writer connection), while
+/// `analysis_limit = 400` bounds each triggered table sample to milliseconds.
+///
+/// # Errors
+/// Propagates any SQLite pragma error.
+pub fn optimize_planner_stats(conn: &Connection) -> StoreResult<()> {
+    conn.pragma_update(None, "analysis_limit", 400)?;
+    conn.execute_batch("PRAGMA optimize = 0x10002;")?;
+    Ok(())
 }
 
 /// `page_count * page_size` — the database's own view of its size, which is
@@ -8343,14 +9032,24 @@ pub(crate) fn purge_session_with_owner(
         rusqlite::params![session_id.to_string()],
     )?;
 
-    // Opt-in retrieval history (#2038) this session recorded. Scoped to this
-    // project because the row is keyed by `(workspace, project, session)` and a
-    // session recorded its retrievals only in the project it queried; the
-    // per-hit rows cascade from the `retrieval_history` delete.
+    // Opt-in retrieval history (#2038) this session recorded. Not scoped to
+    // this project, for the reason the query signals above are not: a record
+    // is filed under the project the session QUERIED, so a session that
+    // searched a sibling scope left its query text there. A session id names
+    // one session, so the delete reaches only this session's rows; the per-hit
+    // rows cascade from it.
     tx.execute(
-        "DELETE FROM retrieval_history \
-          WHERE session_id = ?1 AND workspace_id = ?2 AND project_id = ?3",
-        rusqlite::params![&sid[..], &wid[..], &pid[..]],
+        "DELETE FROM retrieval_history WHERE session_id = ?1",
+        rusqlite::params![&sid[..]],
+    )?;
+
+    // Map-reduce consolidation checkpoints for this session. FK cascade covers
+    // this when foreign_keys = ON; the explicit delete guarantees cleanup even
+    // on connections that did not enable foreign keys.
+    tx.execute(
+        "DELETE FROM consolidation_chunk_progress \
+          WHERE workspace_id = ?1 AND project_id = ?2 AND session_id = ?3",
+        rusqlite::params![&wid[..], &pid[..], &sid[..]],
     )?;
 
     // Tombstone before the row goes, in the same transaction: a purge that
@@ -8532,6 +9231,105 @@ pub fn clear_bootstrap_progress(conn: &Connection, fingerprint: &str) -> StoreRe
     conn.execute(
         "DELETE FROM bootstrap_chunk_progress WHERE fingerprint = ?1",
         params![fingerprint],
+    )?;
+    Ok(())
+}
+
+/// One recorded map-reduce consolidation stage, loaded for resume.
+/// Reuse decisions compare the content fingerprint, so the table's
+/// `created_at` bookkeeping column cannot change which stages resume.
+#[derive(Debug, Clone)]
+pub struct ConsolidationChunkRecord {
+    /// Content-derived fingerprint of the stage.
+    pub chunk_fingerprint: String,
+    /// The stage's validated output, serialized as JSON.
+    pub extraction_json: String,
+}
+
+/// Durably record one validated map-reduce stage. The scope triple is part
+/// of the primary key, so a foreign scope can neither read nor clobber it.
+///
+/// # Errors
+/// Returns [`StoreError`] if the SQL statement fails.
+pub fn record_consolidation_chunk(
+    conn: &Connection,
+    workspace_id: &WorkspaceId,
+    project_id: &ProjectId,
+    session_id: &SessionId,
+    chunk_fingerprint: &str,
+    extraction_json: &str,
+) -> StoreResult<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO consolidation_chunk_progress \
+         (workspace_id, project_id, session_id, chunk_fingerprint, extraction_json, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            workspace_id.as_bytes(),
+            project_id.as_bytes(),
+            session_id.as_bytes(),
+            chunk_fingerprint,
+            extraction_json,
+            Timestamp::now().as_microsecond(),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Load every recorded stage for one session's scope, ordered by
+/// fingerprint — deterministic and independent of the wall clock.
+///
+/// # Errors
+/// Returns [`StoreError`] if the SQL statement fails.
+pub fn load_consolidation_chunks(
+    conn: &Connection,
+    workspace_id: &WorkspaceId,
+    project_id: &ProjectId,
+    session_id: &SessionId,
+) -> StoreResult<Vec<ConsolidationChunkRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT chunk_fingerprint, extraction_json \
+         FROM consolidation_chunk_progress \
+         WHERE workspace_id = ?1 AND project_id = ?2 AND session_id = ?3 \
+         ORDER BY chunk_fingerprint",
+    )?;
+    let rows = stmt
+        .query_map(
+            params![
+                workspace_id.as_bytes(),
+                project_id.as_bytes(),
+                session_id.as_bytes(),
+            ],
+            |row| {
+                Ok(ConsolidationChunkRecord {
+                    chunk_fingerprint: row.get(0)?,
+                    extraction_json: row.get(1)?,
+                })
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Delete every recorded stage for one session's scope. Called after a
+/// successful publication; a crash before this delete is reconciled by the
+/// anchor page's marker.
+///
+/// # Errors
+/// Returns [`StoreError`] if the SQL statement fails.
+pub fn clear_consolidation_chunks(
+    conn: &Connection,
+    workspace_id: &WorkspaceId,
+    project_id: &ProjectId,
+    session_id: &SessionId,
+) -> StoreResult<()> {
+    conn.execute(
+        "DELETE FROM consolidation_chunk_progress \
+         WHERE workspace_id = ?1 AND project_id = ?2 AND session_id = ?3",
+        params![
+            workspace_id.as_bytes(),
+            project_id.as_bytes(),
+            session_id.as_bytes(),
+        ],
     )?;
     Ok(())
 }
@@ -8745,10 +9543,28 @@ pub fn purge_project(
         });
     }
 
-    // Query signals this project's sessions filed under OTHER projects carry
-    // their query text; the cascade below only reaches this project's rows.
+    // Query signals and retrieval history this project's sessions filed under
+    // OTHER projects carry their query text; the cascade below only reaches
+    // this project's rows.
     // Must run before the cascade removes the sessions it matches against.
-    delete_query_signals_of_sessions(&tx, "project_id = ?1", &pid[..])?;
+    // A project id paired with another workspace deletes no project, so it
+    // must not take that live project's signals or history either.
+    let owned: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1 AND workspace_id = ?2)",
+        rusqlite::params![&pid[..], workspace_id.as_bytes()],
+        |row| row.get(0),
+    )?;
+    if owned {
+        delete_query_signals_of_sessions(&tx, "project_id = ?1", &pid[..])?;
+        delete_retrieval_history_of_sessions(&tx, "project_id = ?1", &pid[..])?;
+    }
+
+    // Explicit cleanup for map-reduce checkpoints alongside the FK cascade.
+    tx.execute(
+        "DELETE FROM consolidation_chunk_progress \
+          WHERE workspace_id = ?1 AND project_id = ?2",
+        rusqlite::params![workspace_id.as_bytes(), &pid[..]],
+    )?;
 
     // Cascade handles pages / sessions / observations / handoffs /
     // page_embeddings. The workspace row is intentionally left intact —
@@ -8826,6 +9642,26 @@ fn delete_query_signals_of_sessions(
                      || substr(hex(id), 13, 4) || '-' || substr(hex(id), 17, 4) || '-' \
                      || substr(hex(id), 21, 12)) \
              FROM sessions WHERE {sessions_where})"
+    );
+    Ok(tx.execute(&sql, rusqlite::params![id])? as u64)
+}
+
+/// Delete the retrieval-history records (#2038) of the sessions
+/// `sessions_where` selects, in any project.
+///
+/// Like a query signal, a record is filed under the project that was queried,
+/// so a purge's own cascade misses the records its sessions left in sibling
+/// scopes, and each still holds the session's query text. The per-hit rows
+/// cascade from the delete. No index leads with `session_id`; this rare path
+/// scans the opt-in table rather than make every record maintain one.
+fn delete_retrieval_history_of_sessions(
+    tx: &rusqlite::Transaction<'_>,
+    sessions_where: &str,
+    id: &[u8],
+) -> StoreResult<u64> {
+    let sql = format!(
+        "DELETE FROM retrieval_history WHERE session_id IN ( \
+           SELECT id FROM sessions WHERE {sessions_where})"
     );
     Ok(tx.execute(&sql, rusqlite::params![id])? as u64)
 }
@@ -9001,9 +9837,16 @@ pub fn delete_workspace(
         });
     }
 
-    // Same cross-scope query-signal cleanup as `purge_project`, before the
-    // cascade removes the sessions it matches against.
+    // Same cross-scope query-signal and retrieval-history cleanup as
+    // `purge_project`, before the cascade removes the sessions it matches
+    // against.
     delete_query_signals_of_sessions(&tx, "workspace_id = ?1", &wid[..])?;
+    delete_retrieval_history_of_sessions(&tx, "workspace_id = ?1", &wid[..])?;
+    // Explicit cleanup for map-reduce checkpoints alongside the FK cascade.
+    tx.execute(
+        "DELETE FROM consolidation_chunk_progress WHERE workspace_id = ?1",
+        rusqlite::params![&wid[..]],
+    )?;
     let removed = tx.execute(
         "DELETE FROM workspaces WHERE id = ?1",
         rusqlite::params![&wid[..]],
@@ -9045,8 +9888,73 @@ pub fn delete_workspace(
     })
 }
 
-/// Rename a workspace: a `workspaces.name` UPDATE only — the on-disk dir is
-/// keyed by UUID, so nothing moves. Mirrors [`rename_project`].
+/// Re-resolve every link whose literal target names a renamed workspace, under
+/// either its old or its new name (#2731).
+///
+/// A rename keeps every `PageId`, so a `[[<old-name>/<project>:path]]` edge
+/// keeps pointing at its page although no workspace carries that name any
+/// more, and a `[[<new-name>/<project>:path]]` edge written before the rename
+/// stays unresolved. A clean reindex resolves by literal coordinates, so do the
+/// same here. A project-only `[[_global:path]]` edge names the default
+/// workspace, including a legacy row that stores no workspace (#1042). Bare and
+/// other project-only edges resolve through the source page's `workspace_id`,
+/// which the rename leaves alone.
+fn reresolve_links_naming_renamed_workspace_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    old_name: &str,
+    new_name: &str,
+) -> StoreResult<()> {
+    let mut stmt = tx.prepare(
+        "SELECT l.rowid, p.workspace_id, p.project_id, l.to_workspace, l.to_project, l.to_path \
+         FROM links l \
+         JOIN pages p ON p.id = l.from_page_id \
+         WHERE l.to_project IS NOT NULL \
+           AND (l.to_workspace IN (?1, ?2) \
+                OR (l.to_workspace IS NULL AND l.to_project = ?3 AND ?4 IN (?1, ?2)))",
+    )?;
+    let rows = stmt
+        .query_map(
+            params![
+                old_name,
+                new_name,
+                ai_memory_core::GLOBAL_SCOPE_PROJECT,
+                ai_memory_core::DEFAULT_WORKSPACE_NAME,
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    for (rowid, ws_blob, proj_blob, to_workspace, to_project, to_path) in rows {
+        let source_workspace = WorkspaceId::from_slice(&ws_blob)?;
+        let source_project = ProjectId::from_slice(&proj_blob)?;
+        let link = LinkTarget {
+            workspace: to_workspace,
+            project: Some(to_project),
+            path: PagePath::new(to_path)?,
+            relation: None,
+        };
+        let resolved = latest_page_id_for_link(tx, &source_workspace, &source_project, &link)?;
+        tx.execute(
+            "UPDATE links SET to_page_id = ?1 WHERE rowid = ?2",
+            params![resolved.as_ref().map(|id| &id.as_bytes()[..]), rowid],
+        )?;
+    }
+    Ok(())
+}
+
+/// Rename a workspace: a `workspaces.name` UPDATE, plus re-resolving the links
+/// that name the workspace in the same transaction. The on-disk dir is keyed by
+/// UUID, so nothing moves. Mirrors [`rename_project`].
 ///
 /// # Errors
 /// [`StoreError::InvalidWorkspaceName`] on an empty / `/`-containing name;
@@ -9068,7 +9976,20 @@ pub fn rename_workspace(
             "workspace name must not contain '/'".into(),
         ));
     }
-    let rows = conn.execute(
+    let tx = conn.transaction()?;
+    let current: String = tx
+        .query_row(
+            "SELECT name FROM workspaces WHERE id = ?1",
+            params![workspace_id.as_bytes()],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| {
+            StoreError::NotFound(format!(
+                "workspace id {workspace_id} no longer exists (race with delete)"
+            ))
+        })?;
+    let rows = tx.execute(
         "UPDATE workspaces SET name = ?1 WHERE id = ?2",
         params![trimmed, workspace_id.as_bytes()],
     );
@@ -9076,7 +9997,13 @@ pub fn rename_workspace(
         Ok(0) => Err(StoreError::NotFound(format!(
             "workspace id {workspace_id} no longer exists (race with delete)"
         ))),
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            // A workspace-qualified link resolves by the workspace's name,
+            // which changes here without changing any page id.
+            reresolve_links_naming_renamed_workspace_in_tx(&tx, &current, trimmed)?;
+            tx.commit()?;
+            Ok(())
+        }
         Err(rusqlite::Error::SqliteFailure(err, _))
             if err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
                 || err.code == rusqlite::ErrorCode::ConstraintViolation =>
@@ -9265,6 +10192,20 @@ pub fn move_project_workspace(
             params![&to[..], &pid[..], &from[..]],
         )?;
     }
+    // Map-reduce consolidation checkpoints carry the workspace too, and a
+    // resumed consolidation reads them under the project's new one. Rows an
+    // earlier move left in any other workspace come along. A stage the
+    // destination already holds for the same session and fingerprint was
+    // computed from the same input, so it wins and the duplicate goes.
+    tx.execute(
+        "UPDATE OR IGNORE consolidation_chunk_progress SET workspace_id = ?1 \
+         WHERE project_id = ?2 AND workspace_id != ?1",
+        params![&to[..], &pid[..]],
+    )?;
+    tx.execute(
+        "DELETE FROM consolidation_chunk_progress WHERE project_id = ?1 AND workspace_id != ?2",
+        params![&pid[..], &to[..]],
+    )?;
     // A message names the project on both ends: pending mail addressed to the
     // moved project and mail it sent, which it can still cancel.
     tx.execute(
@@ -9293,6 +10234,12 @@ pub fn move_project_workspace(
     // against the source page's own workspace, so re-resolve them now to match
     // a clean reindex (#2264).
     reresolve_project_only_links_after_move_in_tx(&tx, from_workspace, to_workspace)?;
+    reresolve_workspace_qualified_links_to_moved_project_in_tx(
+        &tx,
+        project_id,
+        from_workspace,
+        to_workspace,
+    )?;
 
     tx.commit()?;
     Ok(MoveSummary {
@@ -9322,6 +10269,10 @@ pub fn move_project_workspace(
 /// name keys move to a target that carries no identity, so identity-based
 /// resolution reaches the merged project; a target that already has one keeps
 /// it.
+///
+/// Edges keep their rows, but a target named by path or project name can now
+/// reach a different page, so those are re-resolved as a clean reindex would
+/// resolve them (#2727).
 pub fn merge_project(
     conn: &mut Connection,
     workspace_id: WorkspaceId,
@@ -9538,6 +10489,20 @@ pub fn merge_project(
             params![dst, src],
         )?;
     }
+    // Map-reduce consolidation checkpoints follow their sessions. Left on the
+    // source, the project delete below would cascade them away and the
+    // resumed consolidation would repeat every completed stage. A stage the
+    // target already holds for the same session and fingerprint was computed
+    // from the same input, so it wins and the duplicate goes.
+    tx.execute(
+        "UPDATE OR IGNORE consolidation_chunk_progress SET workspace_id = ?1, project_id = ?2 \
+         WHERE project_id = ?3",
+        params![ws, dst, src],
+    )?;
+    tx.execute(
+        "DELETE FROM consolidation_chunk_progress WHERE project_id = ?1",
+        params![src],
+    )?;
 
     // Coalesce singleton/project-keyed state instead of discarding either
     // side. A later watermark wins; the earliest initialization remains the
@@ -9721,7 +10686,7 @@ pub fn merge_project(
                 merged.trust_class =
                     TrustClass::least_trusted_of(heads.into_iter().chain(merged.trust_class));
             }
-            let merged_id = upsert_page_in_tx(&tx, &merged, now)?;
+            let merged_id = upsert_page_in_tx(&tx, &merged, now, false)?;
             tx.execute(
                 "UPDATE pages SET created_at = ?2 WHERE id = ?1",
                 params![merged_id.as_bytes(), created_at],
@@ -9742,6 +10707,10 @@ pub fn merge_project(
             page_conflicts += 1;
         }
     }
+
+    // No link row moved with the pages, but their literal coordinates now
+    // reach different pages: re-resolve them as a clean reindex would.
+    reresolve_links_after_merge_in_tx(&tx, &workspace_id, &source_project, &target_project)?;
 
     audit_with_detail(
         &tx,
@@ -10103,6 +11072,22 @@ pub fn move_session(
         params![&sid[..], &to_proj[..]],
     )?;
 
+    // Map-reduce consolidation checkpoints. A resumed consolidation reads
+    // them under the session's new scope, and its publish prunes them there.
+    // A stage the target already holds under the same fingerprint (left by
+    // an earlier move) was computed from the same input, so it wins and the
+    // duplicate goes.
+    tx.execute(
+        "UPDATE OR IGNORE consolidation_chunk_progress SET workspace_id = ?1, project_id = ?2 \
+         WHERE session_id = ?3 AND NOT (workspace_id = ?1 AND project_id = ?2)",
+        params![&to_ws[..], &to_proj[..], &sid[..]],
+    )?;
+    tx.execute(
+        "DELETE FROM consolidation_chunk_progress \
+         WHERE session_id = ?1 AND NOT (workspace_id = ?2 AND project_id = ?3)",
+        params![&sid[..], &to_ws[..], &to_proj[..]],
+    )?;
+
     // Page rows to handle: the source scope's in a real move; in a re-home,
     // any scope other than the target (the source IS the target).
     let page_path = format!("sessions/{session_id}.md");
@@ -10124,6 +11109,7 @@ pub fn move_session(
         params![page_scope_params.0, page_scope_params.1, page_path.as_str()],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    let mut moved_page_ids: Vec<Vec<u8>> = Vec::new();
     if candidate_versions > 0 {
         match pages {
             PagesMode::Move => {
@@ -10142,6 +11128,15 @@ pub fn move_session(
                 if taken.is_some() || candidate_latest > 1 {
                     return Err(StoreError::PagePathTaken { path: page_path });
                 }
+                moved_page_ids = tx
+                    .prepare(&format!(
+                        "SELECT id FROM pages WHERE {page_scope_sql} AND path = ?3"
+                    ))?
+                    .query_map(
+                        params![page_scope_params.0, page_scope_params.1, page_path.as_str()],
+                        |row| row.get(0),
+                    )?
+                    .collect::<Result<_, _>>()?;
                 // The moved versions' `page_sources` rows repeat the page
                 // coordinate (V112); re-stamp them first, while the pages
                 // can still be found under the scope they are leaving.
@@ -10226,6 +11221,7 @@ pub fn move_session(
     }
     if matches!(pages, PagesMode::Move) {
         migrate_moved_page_metadata(&tx, &page_path, &to_ws[..], &to_proj[..])?;
+        reresolve_links_after_session_page_move_in_tx(&tx, &moved_page_ids, &page_path)?;
     }
     summary.page_versions_in_target = tx.query_row(
         "SELECT COUNT(*) FROM pages WHERE workspace_id = ?1 AND project_id = ?2 AND path = ?3",
@@ -10351,6 +11347,66 @@ fn migrate_moved_page_metadata(
                 params![&link.entity_id[..]],
             )?;
         }
+    }
+    Ok(())
+}
+
+/// Re-resolve outgoing bare/project-only links from moved `sessions/<id>.md`
+/// versions and every incoming bare or scoped link targeting `page_path`, so
+/// `move_session(..., PagesMode::Move)` leaves the live `links` graph identical
+/// to a clean `Wiki::reindex_all`.
+fn reresolve_links_after_session_page_move_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    moved_page_ids: &[Vec<u8>],
+    page_path: &str,
+) -> StoreResult<()> {
+    if moved_page_ids.is_empty() {
+        return Ok(());
+    }
+    let placeholders = vec!["?"; moved_page_ids.len()].join(", ");
+    let sql = format!(
+        "SELECT l.rowid, p.workspace_id, p.project_id, l.to_workspace, l.to_project, l.to_path \
+         FROM links l \
+         JOIN pages p ON p.id = l.from_page_id \
+         WHERE (l.from_page_id IN ({placeholders}) \
+                AND (l.to_project IS NULL OR l.to_workspace IS NULL)) \
+            OR l.to_path = ?"
+    );
+    let mut bound: Vec<rusqlite::types::Value> = moved_page_ids
+        .iter()
+        .map(|id| rusqlite::types::Value::Blob(id.clone()))
+        .collect();
+    bound.push(rusqlite::types::Value::Text(page_path.to_owned()));
+
+    let mut stmt = tx.prepare(&sql)?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(bound.iter()), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    for (rowid, ws_blob, proj_blob, to_workspace, to_project, to_path) in rows {
+        let from_workspace = WorkspaceId::from_slice(&ws_blob)?;
+        let from_project = ProjectId::from_slice(&proj_blob)?;
+        let link = LinkTarget {
+            workspace: to_workspace,
+            project: to_project,
+            path: PagePath::new(to_path)?,
+            relation: None,
+        };
+        let resolved = latest_page_id_for_link(tx, &from_workspace, &from_project, &link)?;
+        tx.execute(
+            "UPDATE links SET to_page_id = ?1 WHERE rowid = ?2",
+            params![resolved.as_ref().map(|id| &id.as_bytes()[..]), rowid],
+        )?;
     }
     Ok(())
 }
@@ -10871,6 +11927,249 @@ pub(crate) mod tests {
             rename_workspace(&mut conn, &ws, "   ").unwrap_err(),
             StoreError::InvalidWorkspaceName(_)
         ));
+    }
+
+    #[test]
+    fn rename_workspace_reresolves_links_naming_either_name() {
+        let (_tmp, mut conn, default_ws, scratch) = fresh_db();
+        let team = get_or_create_workspace(&mut conn, "team").unwrap();
+        let api = get_or_create_project(&mut conn, &team, "api", None).unwrap();
+        let other = get_or_create_workspace(&mut conn, "other").unwrap();
+        let other_api = get_or_create_project(&mut conn, &other, "api", None).unwrap();
+        let target_path = "notes/target.md";
+        let target = page(team, api, target_path, "target");
+        let target_id = upsert_page(&mut conn, &target).unwrap();
+        let other_page = page(other, other_api, target_path, "other");
+        let other_id = upsert_page(&mut conn, &other_page).unwrap();
+
+        let link = |ws: &str| LinkTarget {
+            workspace: Some(ws.into()),
+            project: Some("api".into()),
+            path: PagePath::new(target_path).unwrap(),
+            relation: None,
+        };
+        // An observer in a third workspace names the renamed workspace by its
+        // old and its new name, and names an unrelated workspace as a control.
+        let mut observer = page(default_ws, scratch, "notes/observer.md", "observer");
+        observer.links = vec![link("team"), link("crew"), link("other")];
+        let observer_id = upsert_page(&mut conn, &observer).unwrap();
+        // A project-only edge inside the renamed workspace resolves through
+        // the page's workspace id, which the rename leaves alone.
+        let mut local = page(team, api, "notes/local.md", "local");
+        local.links.push(LinkTarget {
+            workspace: None,
+            project: Some("api".into()),
+            path: PagePath::new(target_path).unwrap(),
+            relation: None,
+        });
+        let local_id = upsert_page(&mut conn, &local).unwrap();
+
+        let edge = |conn: &Connection, from: PageId, ws: Option<&str>| {
+            conn.query_row(
+                "SELECT to_page_id FROM links WHERE from_page_id = ?1 AND to_workspace IS ?2",
+                params![from.as_bytes(), ws],
+                |r| r.get::<_, Option<Vec<u8>>>(0),
+            )
+            .unwrap()
+            .map(|b| PageId::from_slice(&b).unwrap())
+        };
+        assert_eq!(edge(&conn, observer_id, Some("team")), Some(target_id));
+        assert_eq!(edge(&conn, observer_id, Some("crew")), None);
+        assert_eq!(edge(&conn, observer_id, Some("other")), Some(other_id));
+        assert_eq!(edge(&conn, local_id, None), Some(target_id));
+
+        rename_workspace(&mut conn, &team, "crew").unwrap();
+
+        assert_eq!(
+            edge(&conn, observer_id, Some("team")),
+            None,
+            "old-name link must go unresolved"
+        );
+        assert_eq!(
+            edge(&conn, observer_id, Some("crew")),
+            Some(target_id),
+            "new-name link must resolve to the renamed workspace's page"
+        );
+        assert_eq!(edge(&conn, observer_id, Some("other")), Some(other_id));
+        assert_eq!(edge(&conn, local_id, None), Some(target_id));
+    }
+
+    /// Before #1042 a `[[_global:path]]` row stored no workspace, and the
+    /// reserved project resolves in the workspace named `default`.
+    #[test]
+    fn rename_workspace_reresolves_legacy_global_links() {
+        let (_tmp, mut conn, default_ws, _scratch) = fresh_db();
+        let global = get_or_create_project(
+            &mut conn,
+            &default_ws,
+            ai_memory_core::GLOBAL_SCOPE_PROJECT,
+            None,
+        )
+        .unwrap();
+        let other = get_or_create_workspace(&mut conn, "other").unwrap();
+        let observer = get_or_create_project(&mut conn, &other, "observer", None).unwrap();
+        let target_path = "notes/target.md";
+        let target = page(default_ws, global, target_path, "target");
+        let target_id = upsert_page(&mut conn, &target).unwrap();
+        let mut source = page(other, observer, "notes/source.md", "source");
+        source.links.push(LinkTarget {
+            workspace: None,
+            project: Some(ai_memory_core::GLOBAL_SCOPE_PROJECT.into()),
+            path: PagePath::new(target_path).unwrap(),
+            relation: None,
+        });
+        let source_id = upsert_page(&mut conn, &source).unwrap();
+        conn.execute(
+            "UPDATE links SET to_workspace = NULL WHERE from_page_id = ?1",
+            params![source_id.as_bytes()],
+        )
+        .unwrap();
+        let edge = |conn: &Connection| {
+            conn.query_row(
+                "SELECT to_page_id FROM links WHERE from_page_id = ?1",
+                params![source_id.as_bytes()],
+                |r| r.get::<_, Option<Vec<u8>>>(0),
+            )
+            .unwrap()
+            .map(|b| PageId::from_slice(&b).unwrap())
+        };
+        assert_eq!(edge(&conn), Some(target_id));
+
+        rename_workspace(&mut conn, &default_ws, "home").unwrap();
+        assert_eq!(
+            edge(&conn),
+            None,
+            "a legacy _global link must go unresolved once default is renamed"
+        );
+
+        rename_workspace(&mut conn, &default_ws, "default").unwrap();
+        assert_eq!(
+            edge(&conn),
+            Some(target_id),
+            "a legacy _global link must resolve again once default is back"
+        );
+    }
+
+    #[test]
+    fn token_retention_preserves_scope_boundary_tools_and_totals() {
+        let (_tmp, mut conn, ws, proj) = fresh_db();
+        let other = get_or_create_project(&mut conn, &ws, "other", None).unwrap();
+        let other_ws = get_or_create_workspace(&mut conn, "other-ws").unwrap();
+        let other_ws_proj = get_or_create_project(&mut conn, &other_ws, "default", None).unwrap();
+        let closed = SessionId::new();
+        let open = SessionId::new();
+        let foreign = SessionId::new();
+        let foreign_ws = SessionId::new();
+        for (sid, workspace, project, ended) in [
+            (closed, ws, proj, true),
+            (open, ws, proj, false),
+            (foreign, ws, other, true),
+            (foreign_ws, other_ws, other_ws_proj, true),
+        ] {
+            begin_session(&mut conn, &hook_session(sid, workspace, project, None)).unwrap();
+            if ended {
+                conn.execute(
+                    "UPDATE sessions SET ended_at=1 WHERE id=?1",
+                    params![sid.as_bytes()],
+                )
+                .unwrap();
+            }
+            for (id, at) in [("old", 99_i64), ("boundary", 100)] {
+                conn.execute("INSERT INTO token_calls(session_id,call_id,input_tokens,output_tokens,cache_write_tokens,cache_read_tokens,observed_at) VALUES(?1,?2,10,2,0,0,?3)", params![sid.as_bytes(),id,at]).unwrap();
+                conn.execute("INSERT INTO token_call_tools(session_id,call_id,tool_id,tool_name,relation) VALUES(?1,?2,'t','test','requested')", params![sid.as_bytes(),id]).unwrap();
+            }
+        }
+        conn.execute("INSERT INTO session_usage(session_id,input_tokens,output_tokens,cache_write_tokens,cache_read_tokens,updated_at) VALUES(?1,25,4,0,0,1)", params![closed.as_bytes()]).unwrap();
+        assert_eq!(
+            prune_token_call_tools(&mut conn, ws, proj, 100, 1).unwrap(),
+            1
+        );
+        assert_eq!(
+            prune_token_call_tools(&mut conn, ws, proj, 100, 1).unwrap(),
+            0
+        );
+        let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("SELECT COUNT(*) FROM token_calls"), 8);
+        assert_eq!(count("SELECT COUNT(*) FROM token_call_tools"), 7);
+        assert_eq!(count("SELECT input_tokens FROM session_usage"), 25);
+        for sid in [open, foreign, foreign_ws] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM token_call_tools WHERE session_id=?1 AND call_id='old'",
+                    params![sid.as_bytes()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1);
+        }
+        let n: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM token_call_tools WHERE session_id=?1 AND call_id='boundary'",
+                params![closed.as_bytes()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn token_tool_prune_then_resume_preserves_call_identity_and_totals() {
+        let (_tmp, mut conn, ws, proj) = fresh_db();
+        let sid = SessionId::new();
+        begin_session(&mut conn, &hook_session(sid, ws, proj, None)).unwrap();
+        let call = |id: &str, input| ai_memory_core::TokenCall {
+            context: None,
+            call_id: id.into(),
+            input_tokens: input,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            model: None,
+        };
+        let old = call("old", 20);
+        upsert_token_calls(&mut conn, sid, std::slice::from_ref(&old)).unwrap();
+        conn.execute(
+            "UPDATE token_calls SET observed_at=1 WHERE session_id=?1",
+            params![sid.as_bytes()],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO token_call_tools(session_id,call_id,tool_id,tool_name,relation) VALUES(?1,'old','t','test','requested')", params![sid.as_bytes()]).unwrap();
+        conn.execute(
+            "UPDATE sessions SET ended_at=1 WHERE id=?1",
+            params![sid.as_bytes()],
+        )
+        .unwrap();
+        assert_eq!(
+            prune_token_call_tools(&mut conn, ws, proj, 2, 1).unwrap(),
+            1
+        );
+        let n: i64 = conn
+            .query_row(
+                "SELECT input_tokens FROM session_usage WHERE session_id=?1",
+                params![sid.as_bytes()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 20);
+        let old_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM token_calls WHERE session_id=?1 AND call_id='old'",
+                params![sid.as_bytes()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            old_count, 1,
+            "prune must preserve the original call before replay"
+        );
+        conn.execute(
+            "UPDATE sessions SET ended_at=NULL WHERE id=?1",
+            params![sid.as_bytes()],
+        )
+        .unwrap();
+        upsert_token_calls(&mut conn, sid, &[old, call("new", 10)]).unwrap();
+        let result: (i64, i64) = conn.query_row("SELECT input_tokens,(SELECT COUNT(*) FROM token_calls WHERE session_id=?1) FROM session_usage WHERE session_id=?1", params![sid.as_bytes()], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(result, (30, 2));
     }
 
     #[test]
@@ -17547,6 +18846,171 @@ pub(crate) mod tests {
         );
     }
 
+    /// A workspace-qualified link naming the moved project follows literal
+    /// coordinates after a move, as a clean reindex would (#2692), including
+    /// when the observer page lives in a third workspace.
+    #[test]
+    fn move_project_workspace_rebinds_workspace_qualified_links_naming_moved_project() {
+        let (_tmp, mut conn, default_ws, _scratch) = fresh_db();
+        let movable =
+            get_or_create_project(&mut conn, &default_ws, "movable-fixture", None).unwrap();
+        let moved_ws = get_or_create_workspace(&mut conn, "moved").unwrap();
+        let third_ws = get_or_create_workspace(&mut conn, "third").unwrap();
+        let observer_project =
+            get_or_create_project(&mut conn, &third_ws, "observer", None).unwrap();
+        let target_id = upsert_page(
+            &mut conn,
+            &page(default_ws, movable, "notes/target.md", "t"),
+        )
+        .unwrap();
+
+        let link = |ws: &str| LinkTarget {
+            workspace: Some(ws.into()),
+            project: Some("movable-fixture".into()),
+            path: PagePath::new("notes/target.md").unwrap(),
+            relation: None,
+        };
+        let mut observer = page(third_ws, observer_project, "notes/observer.md", "o");
+        observer.links = vec![link("default"), link("moved")];
+        let observer_id = upsert_page(&mut conn, &observer).unwrap();
+
+        let edge = |conn: &Connection, ws: &str| -> Option<PageId> {
+            conn.query_row(
+                "SELECT to_page_id FROM links WHERE from_page_id = ?1 AND to_workspace = ?2",
+                params![observer_id.as_bytes(), ws],
+                |r| r.get::<_, Option<Vec<u8>>>(0),
+            )
+            .unwrap()
+            .map(|b| PageId::from_slice(&b).unwrap())
+        };
+        assert_eq!(edge(&conn, "default"), Some(target_id));
+        assert_eq!(edge(&conn, "moved"), None);
+
+        move_project_workspace(&mut conn, &movable, &default_ws, &moved_ws).unwrap();
+
+        assert_eq!(
+            edge(&conn, "default"),
+            None,
+            "old-coordinate link must go unresolved"
+        );
+        assert_eq!(
+            edge(&conn, "moved"),
+            Some(target_id),
+            "new-coordinate link must resolve to the moved page"
+        );
+    }
+
+    /// A merge re-resolves the links whose literal target it changes, as a
+    /// clean reindex of the merged wiki would (#2727): bare links between the
+    /// two halves resolve, a link naming the target reaches the page the source
+    /// brought, and one naming the removed source, directly or qualified from
+    /// another workspace, goes unresolved. A same-named project in another
+    /// workspace keeps the links that resolve to it.
+    #[test]
+    fn merge_project_reresolves_links_naming_either_project() {
+        let (_tmp, mut conn, default_ws, observer) = fresh_db();
+        let source = get_or_create_project(&mut conn, &default_ws, "source", None).unwrap();
+        let target = get_or_create_project(&mut conn, &default_ws, "target", None).unwrap();
+        let other_ws = get_or_create_workspace(&mut conn, "other").unwrap();
+        let other_source = get_or_create_project(&mut conn, &other_ws, "source", None).unwrap();
+        let foreign = get_or_create_project(&mut conn, &other_ws, "observer", None).unwrap();
+        let link = |workspace: Option<&str>, project: Option<&str>, path: &str| LinkTarget {
+            workspace: workspace.map(str::to_owned),
+            project: project.map(str::to_owned),
+            path: PagePath::new(path).unwrap(),
+            relation: None,
+        };
+
+        let mut source_page = page(default_ws, source, "notes/source-only.md", "s");
+        source_page.links = vec![link(None, None, "notes/target-only.md")];
+        let source_id = upsert_page(&mut conn, &source_page).unwrap();
+        let mut target_page = page(default_ws, target, "notes/target-only.md", "t");
+        target_page.links = vec![link(None, None, "notes/source-only.md")];
+        let target_id = upsert_page(&mut conn, &target_page).unwrap();
+        let elsewhere_id = upsert_page(
+            &mut conn,
+            &page(other_ws, other_source, "notes/source-only.md", "e"),
+        )
+        .unwrap();
+        let mut observer_page = page(default_ws, observer, "notes/observer.md", "o");
+        observer_page.links = vec![
+            link(None, Some("source"), "notes/source-only.md"),
+            link(None, Some("target"), "notes/source-only.md"),
+        ];
+        let observer_id = upsert_page(&mut conn, &observer_page).unwrap();
+        let mut foreign_page = page(other_ws, foreign, "notes/foreign.md", "f");
+        foreign_page.links = vec![
+            link(None, Some("source"), "notes/source-only.md"),
+            link(Some("default"), Some("source"), "notes/source-only.md"),
+        ];
+        let foreign_id = upsert_page(&mut conn, &foreign_page).unwrap();
+
+        let edge = |conn: &Connection, from: PageId, ws: Option<&str>, proj: Option<&str>| {
+            conn.query_row(
+                "SELECT to_page_id FROM links \
+                 WHERE from_page_id = ?1 AND to_workspace IS ?2 AND to_project IS ?3",
+                params![from.as_bytes(), ws, proj],
+                |r| r.get::<_, Option<Vec<u8>>>(0),
+            )
+            .unwrap()
+            .map(|b| PageId::from_slice(&b).unwrap())
+        };
+        assert_eq!(edge(&conn, source_id, None, None), None);
+        assert_eq!(edge(&conn, target_id, None, None), None);
+        assert_eq!(
+            edge(&conn, observer_id, None, Some("source")),
+            Some(source_id)
+        );
+        assert_eq!(edge(&conn, observer_id, None, Some("target")), None);
+        assert_eq!(
+            edge(&conn, foreign_id, None, Some("source")),
+            Some(elsewhere_id)
+        );
+        assert_eq!(
+            edge(&conn, foreign_id, Some("default"), Some("source")),
+            Some(source_id)
+        );
+
+        let plan = vec![MergeProjectPage {
+            path: PagePath::new("notes/source-only.md").unwrap(),
+            source_page_id: source_id,
+            target_page_id: None,
+            merged_page: None,
+        }];
+        merge_project(&mut conn, default_ws, source, target, &plan, true).unwrap();
+
+        assert_eq!(
+            edge(&conn, source_id, None, None),
+            Some(target_id),
+            "a bare link from the source half must reach the target's page"
+        );
+        assert_eq!(
+            edge(&conn, target_id, None, None),
+            Some(source_id),
+            "a bare link from the target half must reach the page the source brought"
+        );
+        assert_eq!(
+            edge(&conn, observer_id, None, Some("source")),
+            None,
+            "a link naming the removed source must go unresolved"
+        );
+        assert_eq!(
+            edge(&conn, observer_id, None, Some("target")),
+            Some(source_id),
+            "a link naming the target must reach the page the source brought"
+        );
+        assert_eq!(
+            edge(&conn, foreign_id, Some("default"), Some("source")),
+            None,
+            "a qualified link naming the removed source must go unresolved"
+        );
+        assert_eq!(
+            edge(&conn, foreign_id, None, Some("source")),
+            Some(elsewhere_id),
+            "a link to the same-named project in another workspace must keep its page"
+        );
+    }
+
     #[test]
     fn merge_project_preserves_both_page_histories_and_dependent_rows() {
         let (_tmp, mut conn, ws, source) = fresh_db();
@@ -19235,6 +20699,52 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn sweep_hollow_projects_preserves_projects_with_only_retrieval_history() {
+        let (_tmp, mut conn, workspace_id, _scratch) = fresh_db();
+        let with_history =
+            get_or_create_project(&mut conn, &workspace_id, "query-only", None).unwrap();
+        let empty = get_or_create_project(&mut conn, &workspace_id, "empty-probe", None).unwrap();
+        let eight_days_us: i64 = 8 * 24 * 60 * 60 * 1_000_000;
+        conn.execute(
+            "UPDATE projects SET created_at = created_at - ?1 WHERE id IN (?2, ?3)",
+            params![eight_days_us, with_history.as_bytes(), empty.as_bytes()],
+        )
+        .unwrap();
+
+        crate::retrieval_history::record_retrieval_history(
+            &mut conn,
+            &crate::NewRetrievalHistory {
+                workspace_id,
+                project_id: with_history,
+                session_id: ai_memory_core::SessionId::new(),
+                query: "no hits yet".into(),
+                scope_kind: "project".into(),
+                source: "fts".into(),
+                result_limit: None,
+                min_relevance: None,
+                filters: None,
+                duration_us: 0,
+                result_count: 0,
+                notice: None,
+                hits: Vec::new(),
+            },
+            crate::DEFAULT_RETRIEVAL_HISTORY_RETENTION,
+        )
+        .unwrap();
+
+        let deleted = sweep_hollow_projects(&mut conn, 7).unwrap();
+        assert_eq!(deleted, vec!["empty-probe"]);
+        let recorded: String = conn
+            .query_row(
+                "SELECT query FROM retrieval_history WHERE project_id = ?1",
+                [with_history.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(recorded, "no hits yet");
+    }
+
+    #[test]
     fn sweep_hollow_projects_preserves_purged_session_tombstones() {
         use ai_memory_core::{AgentKind, NewSession, SessionId};
 
@@ -20404,6 +21914,128 @@ pub(crate) mod tests {
         let (_tmp, mut conn, ws, proj) = fresh_db();
         rename_project(&mut conn, &ws, &proj, "renamed-live", None)
             .expect("rename of live project must succeed");
+    }
+
+    #[test]
+    fn rename_project_reresolves_links_to_old_and_new_names() {
+        let (_tmp, mut conn, default, target) = fresh_db();
+        let other = get_or_create_workspace(&mut conn, "other").unwrap();
+        let sibling = get_or_create_project(&mut conn, &other, "scratch", None).unwrap();
+        let target_path = "notes/target.md";
+        let target_page =
+            upsert_page(&mut conn, &page(default, target, target_path, "target")).unwrap();
+        let sibling_page =
+            upsert_page(&mut conn, &page(other, sibling, target_path, "sibling")).unwrap();
+
+        let link = |workspace: Option<&str>, project: Option<&str>| LinkTarget {
+            workspace: workspace.map(str::to_owned),
+            project: project.map(str::to_owned),
+            path: PagePath::new(target_path).unwrap(),
+            relation: None,
+        };
+        let mut local = page(default, target, "notes/local.md", "local");
+        local.links = vec![
+            link(None, None),
+            link(None, Some("scratch")),
+            link(None, Some("renamed")),
+        ];
+        let local_id = upsert_page(&mut conn, &local).unwrap();
+        let mut remote = page(other, sibling, "notes/remote.md", "remote");
+        remote.links = vec![
+            link(None, Some("scratch")),
+            link(Some("default"), Some("scratch")),
+            link(Some("default"), Some("renamed")),
+        ];
+        let remote_id = upsert_page(&mut conn, &remote).unwrap();
+        let resolved = |conn: &Connection, source: PageId, ws, proj| {
+            let blob: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT to_page_id FROM links \
+                     WHERE from_page_id = ?1 AND to_workspace IS ?2 AND to_project IS ?3",
+                    params![source.as_bytes(), ws, proj],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            blob.map(|id| PageId::from_slice(&id).unwrap())
+        };
+        let cases = [
+            (local_id, None, None, Some(target_page), Some(target_page)),
+            (local_id, None, Some("scratch"), Some(target_page), None),
+            (local_id, None, Some("renamed"), None, Some(target_page)),
+            (
+                remote_id,
+                None,
+                Some("scratch"),
+                Some(sibling_page),
+                Some(sibling_page),
+            ),
+            (
+                remote_id,
+                Some("default"),
+                Some("scratch"),
+                Some(target_page),
+                None,
+            ),
+            (
+                remote_id,
+                Some("default"),
+                Some("renamed"),
+                None,
+                Some(target_page),
+            ),
+        ];
+        for (source, ws, proj, before, _) in cases {
+            assert_eq!(resolved(&conn, source, ws, proj), before);
+        }
+        rename_project(&mut conn, &default, &target, "renamed", None).unwrap();
+        for (source, ws, proj, _, after) in cases {
+            assert_eq!(resolved(&conn, source, ws, proj), after, "{ws:?}/{proj:?}");
+        }
+    }
+
+    #[test]
+    fn rename_project_reresolves_legacy_global_links() {
+        let (_tmp, mut conn, default, target) = fresh_db();
+        let other = get_or_create_workspace(&mut conn, "other").unwrap();
+        let observer = get_or_create_project(&mut conn, &other, "observer", None).unwrap();
+        let target_path = "notes/target.md";
+        let target_id =
+            upsert_page(&mut conn, &page(default, target, target_path, "target")).unwrap();
+        let mut source = page(other, observer, "notes/source.md", "source");
+        source.links.push(LinkTarget {
+            workspace: None,
+            project: Some(ai_memory_core::GLOBAL_SCOPE_PROJECT.into()),
+            path: PagePath::new(target_path).unwrap(),
+            relation: None,
+        });
+        let source_id = upsert_page(&mut conn, &source).unwrap();
+        conn.execute(
+            "UPDATE links SET to_workspace = NULL WHERE from_page_id = ?1",
+            [source_id.as_bytes()],
+        )
+        .unwrap();
+        let resolved = |conn: &Connection| {
+            let blob: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT to_page_id FROM links WHERE from_page_id = ?1",
+                    [source_id.as_bytes()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            blob.map(|id| PageId::from_slice(&id).unwrap())
+        };
+        assert_eq!(resolved(&conn), None);
+        rename_project(
+            &mut conn,
+            &default,
+            &target,
+            ai_memory_core::GLOBAL_SCOPE_PROJECT,
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved(&conn), Some(target_id));
+        rename_project(&mut conn, &default, &target, "scratch", None).unwrap();
+        assert_eq!(resolved(&conn), None);
     }
 
     /// A profile project is found by name and a private one's owner is in its
@@ -22803,5 +24435,328 @@ pub(crate) mod tests {
                 .unwrap(),
             "the re-parked session must stay out of the scheduler queue"
         );
+    }
+
+    /// The map-reduce checkpoint key is the full typed scope. Even an
+    /// identical fingerprint under another workspace, project or session
+    /// must be invisible to both load and clear.
+    #[test]
+    fn consolidation_chunk_progress_is_scoped_per_workspace_project_session() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrations::run(&mut conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        let ws = get_or_create_workspace(&mut conn, "ws-own").unwrap();
+        let ws_other = get_or_create_workspace(&mut conn, "ws-other").unwrap();
+        let proj = get_or_create_project(&mut conn, &ws, "proj-own", None).unwrap();
+        let proj_other = get_or_create_project(&mut conn, &ws, "proj-other", None).unwrap();
+        let proj_ws_other =
+            get_or_create_project(&mut conn, &ws_other, "proj-ws-other", None).unwrap();
+        let make_session = |conn: &mut Connection, w: WorkspaceId, p: ProjectId| {
+            let sid = ai_memory_core::SessionId::new();
+            begin_session(
+                conn,
+                &NewSession {
+                    occurred_at: None,
+                    id: sid,
+                    workspace_id: w,
+                    project_id: p,
+                    agent_kind: AgentKind::Codex,
+                    cwd: None,
+                    actor_user: None,
+                    origin: None,
+                },
+            )
+            .unwrap();
+            sid
+        };
+        let session = make_session(&mut conn, ws, proj);
+        let foreign = [
+            (
+                ws_other,
+                proj_ws_other,
+                make_session(&mut conn, ws_other, proj_ws_other),
+            ),
+            (ws, proj_other, make_session(&mut conn, ws, proj_other)),
+            (ws, proj, make_session(&mut conn, ws, proj)),
+        ];
+        for (other_ws, other_proj, other_session) in &foreign {
+            record_consolidation_chunk(
+                &conn,
+                other_ws,
+                other_proj,
+                other_session,
+                "same-fingerprint",
+                "foreign stage",
+            )
+            .unwrap();
+        }
+        record_consolidation_chunk(&conn, &ws, &proj, &session, "same-fingerprint", "own stage")
+            .unwrap();
+        let loaded = load_consolidation_chunks(&conn, &ws, &proj, &session).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].extraction_json, "own stage");
+        clear_consolidation_chunks(&conn, &ws, &proj, &session).unwrap();
+        assert!(
+            load_consolidation_chunks(&conn, &ws, &proj, &session)
+                .unwrap()
+                .is_empty()
+        );
+        for (other_ws, other_proj, other_session) in &foreign {
+            let rows =
+                load_consolidation_chunks(&conn, other_ws, other_proj, other_session).unwrap();
+            assert_eq!(rows.len(), 1, "a foreign scope must keep its own row");
+            assert_eq!(rows[0].extraction_json, "foreign stage");
+        }
+    }
+
+    #[test]
+    fn purge_clears_consolidation_chunk_progress_for_session_project_and_workspace() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrations::run(&mut conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+
+        let ws1 = get_or_create_workspace(&mut conn, "ws-1").unwrap();
+        let ws2 = get_or_create_workspace(&mut conn, "ws-2").unwrap();
+        let proj1a = get_or_create_project(&mut conn, &ws1, "proj-1a", None).unwrap();
+        let proj1b = get_or_create_project(&mut conn, &ws1, "proj-1b", None).unwrap();
+        let proj2 = get_or_create_project(&mut conn, &ws2, "proj-2", None).unwrap();
+
+        let make_session = |conn: &mut Connection, w: WorkspaceId, p: ProjectId| {
+            let sid = ai_memory_core::SessionId::new();
+            begin_session(
+                conn,
+                &NewSession {
+                    occurred_at: None,
+                    id: sid,
+                    workspace_id: w,
+                    project_id: p,
+                    agent_kind: AgentKind::Codex,
+                    cwd: None,
+                    actor_user: None,
+                    origin: None,
+                },
+            )
+            .unwrap();
+            record_consolidation_chunk(conn, &w, &p, &sid, "fp-1", "{\"extractions\":[]}").unwrap();
+            sid
+        };
+
+        let s1 = make_session(&mut conn, ws1, proj1a);
+        let s2 = make_session(&mut conn, ws1, proj1a);
+        let s3 = make_session(&mut conn, ws1, proj1b);
+        let s4 = make_session(&mut conn, ws2, proj2);
+
+        // 1. Session purge removes only s1's chunk progress.
+        purge_session(
+            &mut conn,
+            ws1,
+            proj1a,
+            s1,
+            None,
+            Compaction::Skip,
+            PurgeMode::Commit,
+        )
+        .unwrap();
+        assert!(
+            load_consolidation_chunks(&conn, &ws1, &proj1a, &s1)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            load_consolidation_chunks(&conn, &ws1, &proj1a, &s2)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            load_consolidation_chunks(&conn, &ws1, &proj1b, &s3)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            load_consolidation_chunks(&conn, &ws2, &proj2, &s4)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 2. Project purge removes s2's chunk progress, leaving sibling project and workspace intact.
+        purge_project(
+            &mut conn,
+            &ws1,
+            &proj1a,
+            "ws-1/proj-1a",
+            None,
+            true,
+            Compaction::Skip,
+            PurgeMode::Commit,
+        )
+        .unwrap();
+        assert!(
+            load_consolidation_chunks(&conn, &ws1, &proj1a, &s2)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            load_consolidation_chunks(&conn, &ws1, &proj1b, &s3)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            load_consolidation_chunks(&conn, &ws2, &proj2, &s4)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 3. Workspace delete removes s3's chunk progress, leaving ws2 intact.
+        delete_workspace(&mut conn, &ws1, true, Compaction::Skip, PurgeMode::Commit).unwrap();
+        assert!(
+            load_consolidation_chunks(&conn, &ws1, &proj1b, &s3)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            load_consolidation_chunks(&conn, &ws2, &proj2, &s4)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// The `fingerprint=stage` pairs a resume in this scope would load.
+    fn chunk_stages(
+        conn: &Connection,
+        ws: WorkspaceId,
+        proj: ProjectId,
+        session: SessionId,
+    ) -> Vec<String> {
+        load_consolidation_chunks(conn, &ws, &proj, &session)
+            .unwrap()
+            .into_iter()
+            .map(|c| format!("{}={}", c.chunk_fingerprint, c.extraction_json))
+            .collect()
+    }
+
+    /// A moved session's map-reduce checkpoints follow it, so a resumed
+    /// consolidation in the target scope finds its completed stages and the
+    /// publish there prunes them. A stage the target already holds for the
+    /// same fingerprint (left by a move before the fix) wins over the
+    /// incoming duplicate, and another session's stages stay where they are.
+    #[test]
+    fn move_session_carries_its_consolidation_chunk_progress() {
+        let (_tmp, mut conn, src_ws, src_proj) = fresh_db();
+        let dst_ws = get_or_create_workspace(&mut conn, "other").unwrap();
+        let dst_proj = get_or_create_project(&mut conn, &dst_ws, "target", None).unwrap();
+        let sid = seed_movable_session(&mut conn, src_ws, src_proj);
+        let sibling = SessionId::new();
+        begin_session(&mut conn, &hook_session(sibling, src_ws, src_proj, None)).unwrap();
+        for (ws, project, session, fp, stage) in [
+            (src_ws, src_proj, sid, "fp-a", "stage a"),
+            (src_ws, src_proj, sid, "fp-b", "stage b"),
+            (dst_ws, dst_proj, sid, "fp-b", "kept b"),
+            (src_ws, src_proj, sibling, "fp-a", "sibling"),
+        ] {
+            record_consolidation_chunk(&conn, &ws, &project, &session, fp, stage).unwrap();
+        }
+
+        move_session(
+            &mut conn,
+            sid,
+            dst_ws,
+            dst_proj,
+            PagesMode::Move,
+            None,
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(
+            chunk_stages(&conn, dst_ws, dst_proj, sid),
+            ["fp-a=stage a", "fp-b=kept b"]
+        );
+        assert!(chunk_stages(&conn, src_ws, src_proj, sid).is_empty());
+        assert_eq!(
+            chunk_stages(&conn, src_ws, src_proj, sibling),
+            ["fp-a=sibling"]
+        );
+    }
+
+    /// Moving a project to another workspace takes its sessions' map-reduce
+    /// checkpoints along, including a row that a move before the fix left in
+    /// a third workspace. A stage the destination already holds for the same
+    /// session and fingerprint wins, and another project's stages stay put.
+    #[test]
+    fn move_project_workspace_carries_consolidation_chunk_progress() {
+        let (_tmp, mut conn, src_ws, proj) = fresh_db();
+        let dst_ws = get_or_create_workspace(&mut conn, "other").unwrap();
+        let third_ws = get_or_create_workspace(&mut conn, "third").unwrap();
+        let other_proj = get_or_create_project(&mut conn, &src_ws, "other", None).unwrap();
+        let sid = SessionId::new();
+        begin_session(&mut conn, &hook_session(sid, src_ws, proj, None)).unwrap();
+        end_session(&mut conn, &sid, None).unwrap();
+        let other = SessionId::new();
+        begin_session(&mut conn, &hook_session(other, src_ws, other_proj, None)).unwrap();
+        for (ws, project, session, fp, stage) in [
+            (src_ws, proj, sid, "fp-a", "stage a"),
+            (src_ws, proj, sid, "fp-b", "stage b"),
+            (dst_ws, proj, sid, "fp-b", "kept b"),
+            (third_ws, proj, sid, "fp-c", "stage c"),
+            (src_ws, other_proj, other, "fp-a", "other"),
+        ] {
+            record_consolidation_chunk(&conn, &ws, &project, &session, fp, stage).unwrap();
+        }
+
+        move_project_workspace(&mut conn, &proj, &src_ws, &dst_ws).unwrap();
+
+        assert_eq!(
+            chunk_stages(&conn, dst_ws, proj, sid),
+            ["fp-a=stage a", "fp-b=kept b", "fp-c=stage c"]
+        );
+        assert!(chunk_stages(&conn, src_ws, proj, sid).is_empty());
+        assert!(chunk_stages(&conn, third_ws, proj, sid).is_empty());
+        assert_eq!(
+            chunk_stages(&conn, src_ws, other_proj, other),
+            ["fp-a=other"]
+        );
+    }
+
+    /// Merging a project moves its sessions' map-reduce checkpoints into the
+    /// target instead of letting the source's delete cascade them away. A
+    /// stage the target already holds for the same session and fingerprint
+    /// wins, and the stages of the target's own sessions and of another
+    /// project stay put.
+    #[test]
+    fn merge_project_carries_consolidation_chunk_progress() {
+        let (_tmp, mut conn, ws, source) = fresh_db();
+        let target = get_or_create_project(&mut conn, &ws, "target", None).unwrap();
+        let other_proj = get_or_create_project(&mut conn, &ws, "other", None).unwrap();
+        let sid = SessionId::new();
+        begin_session(&mut conn, &hook_session(sid, ws, source, None)).unwrap();
+        end_session(&mut conn, &sid, None).unwrap();
+        let resident = SessionId::new();
+        begin_session(&mut conn, &hook_session(resident, ws, target, None)).unwrap();
+        let other = SessionId::new();
+        begin_session(&mut conn, &hook_session(other, ws, other_proj, None)).unwrap();
+        for (project, session, fp, stage) in [
+            (source, sid, "fp-a", "stage a"),
+            (source, sid, "fp-b", "stage b"),
+            (target, sid, "fp-b", "kept b"),
+            (target, resident, "fp-a", "resident"),
+            (other_proj, other, "fp-a", "other"),
+        ] {
+            record_consolidation_chunk(&conn, &ws, &project, &session, fp, stage).unwrap();
+        }
+
+        merge_project(&mut conn, ws, source, target, &[], true).unwrap();
+
+        assert_eq!(
+            chunk_stages(&conn, ws, target, sid),
+            ["fp-a=stage a", "fp-b=kept b"]
+        );
+        assert_eq!(chunk_stages(&conn, ws, target, resident), ["fp-a=resident"]);
+        assert_eq!(chunk_stages(&conn, ws, other_proj, other), ["fp-a=other"]);
     }
 }

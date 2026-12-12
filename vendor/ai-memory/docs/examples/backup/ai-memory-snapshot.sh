@@ -20,7 +20,20 @@
 # Configure these variables for your host, or export them from the
 # systemd unit's Environment= lines. Sample values are commented out.
 : "${REPO_DIR:=$HOME/ai-memory-backup}"           # local mirror checkout, `git init`'d and pointed at a remote
-: "${DATA_SRC:=$HOME/.local/share/ai-memory}"     # ai-memory data dir
+if [[ -z "${DATA_SRC:-}" ]]; then
+    if [[ "$OSTYPE" == darwin* ]]; then
+        data_home="$HOME/Library/Application Support"
+    elif [[ "${XDG_DATA_HOME:-}" == /* ]]; then
+        data_home="$XDG_DATA_HOME"
+    else
+        data_home="$HOME/.local/share"
+    fi
+    DATA_SRC="${AI_MEMORY_DATA_DIR:-$data_home/ai-memory}"
+fi
+# Pass the same absolute source path to rsync and the backup command.
+if [[ "$DATA_SRC" != /* ]]; then
+    DATA_SRC="$PWD/$DATA_SRC"
+fi
 cfg_src_is_default=false
 if [[ -z "${CFG_SRC:-}" ]]; then
     CFG_SRC="$HOME/.config/ai-memory"              # may hold provider env files
@@ -88,17 +101,17 @@ else
     rsync -a --delete "${config_excludes[@]}" "$CFG_SRC/" "$REPO_DIR/config/"
 fi
 
-cd "$REPO_DIR"
-git add -A
+git -C "$REPO_DIR" add -A
 
-if git diff --cached --quiet; then
+if git -C "$REPO_DIR" diff --cached --quiet; then
     echo "no changes since last snapshot; skipping commit"
 else
-    git commit -m "auto: snapshot $stamp" | tail -3
+    git -C "$REPO_DIR" commit -m "auto: snapshot $stamp" | tail -3
 fi
 echo "--- push ---"
 push_status=0
-timeout 180 git push origin "$(git rev-parse --abbrev-ref HEAD)" 2>&1 | tail -10 || push_status=$?
+timeout 180 git -C "$REPO_DIR" push origin \
+    "$(git -C "$REPO_DIR" rev-parse --abbrev-ref HEAD)" 2>&1 | tail -10 || push_status=$?
 if (( push_status != 0 )); then
     echo "mirror push failed (status $push_status); continuing with the online snapshot" >&2
 fi
