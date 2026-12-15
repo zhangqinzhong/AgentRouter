@@ -31,6 +31,7 @@ jobs:
         shell: bash
         run: test "$GITHUB_REF_TYPE" = tag
       - run: node build/verify-release-version.mjs
+      - run: node build/check-model-catalog-age.mjs
       - name: Validate source
         run: |
           npm run typecheck

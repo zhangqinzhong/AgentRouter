@@ -137,7 +137,7 @@ test("ZCode model catalog resolves physical models for materialized Fusion selec
     );
 
     assert.equal(models[fusionModel].context_window, 1_050_000);
-    assert.equal(models["Fusion/deepseek-context"].context_window, 1_050_000);
+    assert.equal(models["Fusion/deepseek-context"].context_window, 1_049_000);
     assert.equal(models["Codex API/fusion-gpt-5.6-sol"].context_window, 1_050_000);
     assert.equal(models["Codex API/gpt-5.6-sol-fusion"].context_window, 1_050_000);
     assert.equal(models["Fusion/dynamic-route"].context_window, 128_000);

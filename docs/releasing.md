@@ -8,6 +8,8 @@
 
 功能版和破坏性更新先发 `x.y.z-rc.1`；需要更早预览时可先发 `x.y.z-beta.1`。候选版全平台构建成功、校验并实际验证后，另开稳定版 PR，把版本改为 `x.y.z`，并在发布计划中设置 `candidate: "vx.y.z-rc.N"`。稳定版与候选版之间只允许版本、更新日志及发布说明变化；有源码变化必须先发下一个候选版。预发布在 GitHub 标记为 prerelease 且 `latest=false`，不进入稳定版更新源。
 
+候选版提交前执行 `npm run models:update` 刷新内置模型目录（`packages/core/models.json`，供应商模型的上下文、价格和推理档位预设都来自它，应用运行时不会自动更新），检查差异后一并提交；Release Kickoff 和 Release 都用 `node build/check-model-catalog-age.mjs` 拒绝比发布提交早 30 天以上生成的目录。目录刷新后上游数据可能改名或下架模型，以单元测试失败的形式暴露，按新数据更新预设映射和测试。
+
 提交前执行 `node build/verify-release-version.mjs`。PR CI 检查类型、采集器、核心、UI、浏览器回归、Rust 会话引擎、原生视图差异及 Swift 测试。合并前检查 PR 的全部 CI 结果，解决失败后再合并。
 
 合并到 main 后，Release Kickoff 验证计划，创建不可移动的 tag 并显式启动 Release。不要另行手动推同名 tag；已有 tag 指向不同提交时流程停止。

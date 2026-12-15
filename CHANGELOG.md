@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Fixes
+- Fill context, pricing, reasoning and image presets for relay providers from the model id when the provider itself is not in the model catalog, preferring the model maker's record (`baosiai/claude-opus-5-5` → `anthropic/claude-opus-5-5`).
+- Resolve bare model ids that several catalog owners list to the maker's record instead of treating them as unknown, so relay models get catalog limits, 1M context variants and Codex reasoning levels.
+- Show each model's preset (context, input/output price, reasoning range) in the provider model list, mark models without one as not recognized, and name the catalog record a preset came from.
+- Point the Kimi Code preset at the renamed `kimi-code-plan-cn` catalog provider.
+
+### Maintenance
+- Refresh the bundled model catalog (generated 2026-12-15) and require release builds to ship a catalog generated within 30 days of the release commit.
+
 ## 1.14.0-rc.4 - 2026-12-12
 
 ### Features

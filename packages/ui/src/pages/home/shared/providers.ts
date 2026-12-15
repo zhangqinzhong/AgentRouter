@@ -24,6 +24,8 @@ import type {
   ProviderAccountStandardConnectorConfig,
   ProviderAccountWebContentJsonConnectorConfig,
   ProviderCredentialConfig,
+  ProviderCatalogModelSource,
+  ProviderCatalogModelsRequest,
   ProviderDeepLinkPayload,
   ProviderModelMetadata,
   RouterFallbackConfig,
@@ -557,6 +559,115 @@ function isLocalGrokProvider(provider: GatewayProviderConfig): boolean {
   const baseUrl = normalizeProviderBaseUrl(providerBaseUrl(provider)).toLowerCase();
   const name = provider.name?.toLowerCase() ?? "";
   return baseUrl.includes("cli-chat-proxy.grok.com") || name.includes("grok");
+}
+
+export type ProviderCatalogModelPresets = {
+  metadata?: Record<string, ProviderModelMetadata>;
+  sources?: Record<string, ProviderCatalogModelSource>;
+};
+
+// The catalog lookup is local and cheap, but OpenRouter-sized lists still cross IPC.
+const providerCatalogPresetModelLimit = 600;
+
+/**
+ * Loads the catalog presets (context, pricing, reasoning, capabilities) for the given
+ * models. Relays on their own hosts are not in the catalog, so presets resolve from the
+ * model ids alone; `sources` says which catalog record each preset came from.
+ */
+export async function loadProviderCatalogModelPresets(
+  request: Omit<ProviderCatalogModelsRequest, "models">,
+  models: string[]
+): Promise<ProviderCatalogModelPresets> {
+  const gatewayApi = typeof window === "undefined" ? undefined : window.agentrouter;
+  const requestedModels = mergeProviderModelLists(models).slice(0, providerCatalogPresetModelLimit);
+  if (!gatewayApi?.getProviderCatalogModels || requestedModels.length === 0) {
+    return {};
+  }
+  try {
+    const result = await gatewayApi.getProviderCatalogModels({ ...request, models: requestedModels });
+    const wanted = new Set(requestedModels);
+    const pick = <T,>(record: Record<string, T> | undefined) => {
+      const entries = Object.entries(record ?? {}).filter(([model]) => wanted.has(model));
+      return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+    };
+    return {
+      metadata: pick(result.modelMetadata),
+      sources: pick(result.modelMetadataSources)
+    };
+  } catch {
+    return {};
+  }
+}
+
+/** Field-level overlay of a user's model settings over the catalog preset. */
+export function effectiveProviderModelMetadata(
+  preset: ProviderModelMetadata | undefined,
+  configured: ProviderModelMetadata | undefined
+): ProviderModelMetadata | undefined {
+  if (!preset) return configured;
+  if (!configured) return preset;
+  const capabilities = preset.capabilities || configured.capabilities
+    ? { ...(preset.capabilities ?? {}), ...(configured.capabilities ?? {}) }
+    : undefined;
+  const pricing = configured.pricing ?? preset.pricing;
+  return {
+    ...preset,
+    ...configured,
+    ...(capabilities ? { capabilities } : {}),
+    ...(pricing ? { pricing } : {})
+  };
+}
+
+export type ProviderModelPresetSummary = {
+  context?: string;
+  price?: string;
+  reasoning?: string[];
+};
+
+export function providerModelPresetSummary(
+  metadata: ProviderModelMetadata | undefined,
+  locale?: Intl.LocalesArgument
+): ProviderModelPresetSummary | undefined {
+  if (!metadata) {
+    return undefined;
+  }
+  const contextWindow = metadata.contextWindow ?? metadata.maxContextWindow;
+  const input = metadata.pricing?.inputUsdPerMillionTokens;
+  const output = metadata.pricing?.outputUsdPerMillionTokens;
+  const efforts = (metadata.supportedReasoningLevels ?? [])
+    .map((level) => level.effort.trim().toLowerCase())
+    .filter((effort) => effort && effort !== "none");
+  const summary: ProviderModelPresetSummary = {};
+  if (contextWindow && contextWindow > 0) {
+    summary.context = formatModelContextWindow(contextWindow, locale);
+  }
+  if (input !== undefined && output !== undefined) {
+    summary.price = "$" + formatModelPrice(input, locale) + " / $" + formatModelPrice(output, locale);
+  }
+  if (efforts.length > 0) {
+    summary.reasoning = efforts.length > 1 ? [efforts[0]!, efforts.at(-1)!] : [efforts[0]!];
+  }
+  return Object.keys(summary).length > 0 ? summary : undefined;
+}
+
+function formatModelContextWindow(tokens: number, locale?: Intl.LocalesArgument): string {
+  const format = (value: number, unit: string) =>
+    new Intl.NumberFormat(locale, { maximumFractionDigits: 2 }).format(value) + unit;
+  if (tokens >= 1_000_000) return format(tokens / 1_000_000, "M");
+  if (tokens >= 1_000) return format(Math.round(tokens / 1_000), "K");
+  return format(tokens, "");
+}
+
+function formatModelPrice(value: number, locale?: Intl.LocalesArgument): string {
+  return new Intl.NumberFormat(locale, { maximumFractionDigits: value > 0 && value < 0.1 ? 4 : 2 }).format(value);
+}
+
+/** "anthropic/claude-opus-5-5": the catalog record a preset was read from. */
+export function providerCatalogModelSourceLabel(source: ProviderCatalogModelSource | undefined): string | undefined {
+  if (!source) {
+    return undefined;
+  }
+  return source.catalogModel.includes("/") ? source.catalogModel : source.provider + "/" + source.catalogModel;
 }
 
 export type ProviderDeepLinkCatalogModelsResolution = {

@@ -1,4 +1,5 @@
 import type {
+  ProviderCatalogModelSource,
   ProviderCatalogModelsRequest,
   ProviderCatalogModelsResult,
   ProviderModelMetadata,
@@ -7,6 +8,7 @@ import type {
 import { providerUrlWithDefaultScheme } from "@agentrouter/core/providers/url";
 import { loadModelCatalogPayload } from "@agentrouter/core/models/catalog-file";
 import { findProviderPreset, findProviderPresetByBaseUrl } from "@agentrouter/core/providers/presets/index";
+import { CatalogModelKeyIndex, catalogMakerProviderIds } from "@agentrouter/core/models/catalog-model-key";
 
 type CatalogProviderEntry = {
   apiUrls: string[];
@@ -19,6 +21,7 @@ type CatalogProviderEntry = {
 };
 
 type CatalogIndex = {
+  byModel: CatalogModelKeyIndex<Record<string, unknown>>;
   loadedFrom?: string;
   providers: CatalogProviderEntry[];
 };
@@ -41,7 +44,7 @@ const presetCatalogProviderIds: Record<string, string[]> = {
   bailian: ["alibaba-cn"],
   deepseek: ["deepseek"],
   gemini: ["google"],
-  "kimi-coding": ["kimi-for-coding"],
+  "kimi-coding": ["kimi-code-plan-cn"],
   mistral: ["mistral"],
   moonshot: ["moonshotai-cn"],
   "moonshot-global": ["moonshotai"],
@@ -65,7 +68,7 @@ const presetCatalogModelOverrides: Record<string, CatalogProviderModelOverride> 
       "kimi-for-coding": "K2.7 Code"
     },
     models: ["kimi-for-coding"],
-    provider: "kimi-for-coding",
+    provider: "kimi-code-plan-cn",
     providerName: "Kimi Code"
   }
 };
@@ -76,7 +79,7 @@ const CATALOG_RESULT_CACHE_LIMIT = 512;
 
 export function getProviderCatalogModels(request: ProviderCatalogModelsRequest): ProviderCatalogModelsResult {
   const index = loadCatalogIndex();
-  const key = JSON.stringify([request.providerPresetId, request.baseUrl, request.name, request.providerIds]);
+  const key = JSON.stringify([request.providerPresetId, request.baseUrl, request.name, request.providerIds, request.models]);
   const cached = catalogResultCache.get(key);
   if (cached) {
     return { ...cached };
@@ -90,6 +93,89 @@ export function getProviderCatalogModels(request: ProviderCatalogModelsRequest):
 }
 
 function resolveProviderCatalogModels(index: CatalogIndex, request: ProviderCatalogModelsRequest): ProviderCatalogModelsResult {
+  const result = resolveProviderCatalogProviderModels(index, request);
+  return request.models?.length ? withModelIdFallback(index, result, request.models) : result;
+}
+
+/**
+ * Fills metadata for requested models the matched provider does not list (or when no
+ * provider matched, as for relays on their own hosts) from the catalog record the bare
+ * model id resolves to, and records where every requested model's preset came from.
+ */
+function withModelIdFallback(
+  index: CatalogIndex,
+  result: ProviderCatalogModelsResult,
+  models: string[]
+): ProviderCatalogModelsResult {
+  const modelMetadata: Record<string, ProviderModelMetadata> = { ...(result.modelMetadata ?? {}) };
+  const modelMetadataSources: Record<string, ProviderCatalogModelSource> = { ...(result.modelMetadataSources ?? {}) };
+  // A provider matched only by a similar name ("Relay" ⊂ "proxystacksrelay") is a guess:
+  // the maker's record for the model id is the better preset whenever one resolves.
+  const providerMatchIsGuess = result.matchedBy === "provider-name";
+  for (const model of uniqueStrings(models)) {
+    if (modelMetadata[model] && providerMatchIsGuess) {
+      const fallback = catalogModelMetadataForModelId(index, model);
+      if (fallback) {
+        modelMetadata[model] = fallback.metadata;
+        modelMetadataSources[model] = fallback.source;
+        continue;
+      }
+    }
+    if (modelMetadata[model]) {
+      if (!modelMetadataSources[model] && result.provider) {
+        modelMetadataSources[model] = {
+          catalogModel: model,
+          matchedBy: "provider",
+          provider: result.provider,
+          ...(result.providerName ? { providerName: result.providerName } : {})
+        };
+      }
+      continue;
+    }
+    const fallback = catalogModelMetadataForModelId(index, model);
+    if (!fallback) {
+      continue;
+    }
+    modelMetadata[model] = fallback.metadata;
+    modelMetadataSources[model] = fallback.source;
+  }
+  return {
+    ...result,
+    modelMetadata: nonEmptyRecord(modelMetadata),
+    modelMetadataSources: nonEmptyRecord(modelMetadataSources)
+  };
+}
+
+function catalogModelMetadataForModelId(
+  index: CatalogIndex,
+  model: string
+): { metadata: ProviderModelMetadata; source: ProviderCatalogModelSource } | undefined {
+  const item = index.byModel.find(model);
+  if (!item) {
+    return undefined;
+  }
+  const owner = stringValue(item.provider) || (stringValue(item.id).split("/")[0] ?? "");
+  const ownerTokens = new Set(catalogMakerProviderIds(owner).map(normalizeProviderToken));
+  const sourceRecords = Array.isArray(item.sourceRecords) ? item.sourceRecords.filter(isRecord) : [];
+  const ownerRecord = sourceRecords.find((record) => ownerTokens.has(normalizeProviderToken(stringValue(record.provider))));
+  const catalogModel = stringValue(item.model) || stringValue(item.id);
+  const metadata = providerModelMetadataFromCatalog(item, ownerRecord ?? {}, owner, catalogModel, ownerTokens);
+  if (!metadata) {
+    return undefined;
+  }
+  const providerName = stringValue(ownerRecord?.providerName);
+  return {
+    metadata,
+    source: {
+      catalogModel: stringValue(item.id) || catalogModel,
+      matchedBy: "model",
+      provider: owner,
+      ...(providerName ? { providerName } : {})
+    }
+  };
+}
+
+function resolveProviderCatalogProviderModels(index: CatalogIndex, request: ProviderCatalogModelsRequest): ProviderCatalogModelsResult {
   const modelOverride = providerCatalogModelOverride(request);
   if (modelOverride) {
     const { metadataModelAliases, ...result } = modelOverride;
@@ -184,18 +270,30 @@ function loadCatalogIndex(): CatalogIndex {
   }
 
   catalogIndex = {
+    byModel: createCatalogModelIndex(),
     providers: []
   };
   return catalogIndex;
 }
 
+function createCatalogModelIndex(): CatalogModelKeyIndex<Record<string, unknown>> {
+  return new CatalogModelKeyIndex((item) => ({
+    owner: stringValue(item.provider) || (stringValue(item.id).split("/")[0] ?? ""),
+    providerCount: stringListValue(item.providers).length
+  }));
+}
+
 function buildCatalogIndex(payload: unknown, loadedFrom: string): CatalogIndex {
   const providers = new Map<string, MutableCatalogProviderEntry>();
+  const byModel = createCatalogModelIndex();
   const models = isRecord(payload) && Array.isArray(payload.models) ? payload.models : [];
 
   for (const item of models) {
     if (!isRecord(item)) {
       continue;
+    }
+    if (catalogModelCanRouteText(item, {})) {
+      byModel.add([stringValue(item.model), stringValue(item.id), ...stringListValue(item.aliases)], item);
     }
 
     // Direct provider records precede aggregators for the same exact model ID.
@@ -242,6 +340,7 @@ function buildCatalogIndex(payload: unknown, loadedFrom: string): CatalogIndex {
   }
 
   return {
+    byModel,
     loadedFrom,
     providers: Array.from(providers.values()).map((entry) => ({
       apiUrls: Array.from(entry.apiUrls),
@@ -271,7 +370,8 @@ function providerModelMetadataFromCatalog(
   modelEntry: Record<string, unknown>,
   sourceRecord: Record<string, unknown>,
   provider: string,
-  model: string
+  model: string,
+  pricingProviders: ReadonlySet<string> = new Set([normalizeProviderToken(provider)])
 ): ProviderModelMetadata | undefined {
   const limits = isRecord(modelEntry.limits) ? modelEntry.limits : {};
   const sourceMetadata = isRecord(sourceRecord.metadata) ? sourceRecord.metadata : {};
@@ -286,7 +386,7 @@ function providerModelMetadataFromCatalog(
   const webSearch = booleanValue(capabilities.webSearch);
   const supportedReasoningLevels = catalogReasoningLevels(sourceRecord, capabilities);
   const supportsReasoningSummaries = booleanValue(capabilities.reasoning);
-  const pricing = providerModelPricingFromCatalog(modelEntry, provider, model);
+  const pricing = providerModelPricingFromCatalog(modelEntry, pricingProviders, model);
   const metadata: ProviderModelMetadata = {
     ...(imageInput !== undefined || webSearch !== undefined
       ? {
@@ -335,18 +435,17 @@ function reasoningEffortDescription(effort: string): string {
 
 function providerModelPricingFromCatalog(
   modelEntry: Record<string, unknown>,
-  provider: string,
+  providers: ReadonlySet<string>,
   model: string
 ): ProviderModelPricing | undefined {
   const pricing = isRecord(modelEntry.pricing) ? modelEntry.pricing : {};
   const offers = Array.isArray(pricing.offers) ? pricing.offers.filter(isRecord) : [];
-  const normalizedProvider = normalizeProviderToken(provider);
   const normalizedModel = normalizeModelToken(model);
   const matchingOffers = offers
     .map((candidate, index) => ({
       candidate,
       index,
-      providerMatch: normalizeProviderToken(stringValue(candidate.provider)) === normalizedProvider,
+      providerMatch: providers.has(normalizeProviderToken(stringValue(candidate.provider))),
       modelMatch: normalizeModelToken(stringValue(candidate.model)) === normalizedModel,
       sourceRank: catalogPricingSourceRank(stringValue(candidate.source))
     }))

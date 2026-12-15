@@ -39,7 +39,7 @@ test("#1775 all identity inputs invalidate the catalog lookup, including in-plac
   assert.equal(getProviderCatalogModels(request).provider, "anthropic");
   request.providerIds = [];
   request.providerPresetId = "kimi-coding";
-  assert.equal(getProviderCatalogModels(request).provider, "kimi-for-coding");
+  assert.equal(getProviderCatalogModels(request).provider, "kimi-code-plan-cn");
   request.providerPresetId = "";
   request.baseUrl = "https://api.openai.com/v1";
   assert.equal(getProviderCatalogModels(request).provider, "openai");

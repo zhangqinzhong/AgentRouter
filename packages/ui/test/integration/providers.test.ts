@@ -7,7 +7,7 @@ import { geminiProviderPreset } from "@agentrouter/core/providers/presets/gemini
 import { minimaxChinaProviderPreset } from "@agentrouter/core/providers/presets/minimax/index.ts";
 import { moonshotGlobalProviderPreset } from "@agentrouter/core/providers/presets/moonshot/index.ts";
 import { qiniuAiProviderPreset } from "@agentrouter/core/providers/presets/qiniu-ai/index.ts";
-import { createProviderDraftFromDeepLinkPayload } from "@agentrouter/ui/pages/home/shared/providers.ts";
+import { createProviderDraftFromDeepLinkPayload, effectiveProviderModelMetadata, loadProviderCatalogModelPresets, providerModelPresetSummary } from "@agentrouter/ui/pages/home/shared/providers.ts";
 import { getProviderPresets } from "@agentrouter/core/providers/presets/index.ts";
 import { xiaomiMimoProviderPreset } from "@agentrouter/core/providers/presets/xiaomi/index.ts";
 import { AddProviderDialog, AddProviderForm, ProviderConnectivityCheckDialog, ProvidersView, localAgentProviderAlreadyImported, localAgentProviderPluginSuffixesForCandidate, uniqueProviderProbeProtocolRows } from "@agentrouter/ui/pages/home/components/providers.tsx";
@@ -1747,4 +1747,100 @@ test("Xiaomi preset deep links use current default IDs without replacing explici
       assert.equal(explicit.modelsText, "custom-model");
     }
   }
+});
+
+test("model preset summaries show context, price and the reasoning range", () => {
+  assert.deepEqual(providerModelPresetSummary({
+    contextWindow: 1_050_000,
+    pricing: { inputUsdPerMillionTokens: 8, outputUsdPerMillionTokens: 40 },
+    supportedReasoningLevels: [
+      { description: "None", effort: "none" },
+      { description: "Low", effort: "low" },
+      { description: "High", effort: "high" },
+      { description: "Max", effort: "max" }
+    ]
+  }, "en-US"), { context: "1.05M", price: "$8 / $40", reasoning: ["low", "max"] });
+  assert.deepEqual(providerModelPresetSummary({ contextWindow: 200_000 }, "en-US"), { context: "200K" });
+  assert.equal(providerModelPresetSummary({ pricing: { inputUsdPerMillionTokens: 1 } }, "en-US"), undefined);
+  assert.equal(providerModelPresetSummary(undefined), undefined);
+});
+
+test("configured model settings overlay the catalog preset field by field", () => {
+  const effective = effectiveProviderModelMetadata(
+    { capabilities: { imageInput: true, webSearch: false }, contextWindow: 1_000_000, pricing: { inputUsdPerMillionTokens: 4, outputUsdPerMillionTokens: 20 } },
+    { capabilities: { webSearch: true }, contextWindow: 200_000 }
+  );
+  assert.deepEqual(effective, {
+    capabilities: { imageInput: true, webSearch: true },
+    contextWindow: 200_000,
+    pricing: { inputUsdPerMillionTokens: 4, outputUsdPerMillionTokens: 20 }
+  });
+});
+
+test("catalog presets load for relay models through the app bridge", async () => {
+  const previous = (globalThis as { window?: unknown }).window;
+  const requests: unknown[] = [];
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      ...(previous as object),
+      agentrouter: {
+        getProviderCatalogModels: async (request: { models?: string[] }) => {
+          requests.push(request);
+          return {
+            modelMetadata: { "glm-5.4": { contextWindow: 1_048_576 }, unrelated: { contextWindow: 1 } },
+            modelMetadataSources: { "glm-5.4": { catalogModel: "z-ai/glm-5.4", matchedBy: "model", provider: "z-ai" } },
+            models: []
+          };
+        }
+      }
+    }
+  });
+  try {
+    const presets = await loadProviderCatalogModelPresets({ baseUrl: "https://relay.invalid/v1", name: "Relay" }, ["glm-5.4", " glm-5.4 ", "custom"]);
+    assert.deepEqual(requests, [{ baseUrl: "https://relay.invalid/v1", models: ["glm-5.4", "custom"], name: "Relay" }]);
+    assert.deepEqual(presets.metadata, { "glm-5.4": { contextWindow: 1_048_576 } });
+    assert.equal(presets.sources?.["glm-5.4"]?.catalogModel, "z-ai/glm-5.4");
+    assert.deepEqual(await loadProviderCatalogModelPresets({}, []), {});
+  } finally {
+    Object.defineProperty(globalThis, "window", { configurable: true, value: previous });
+  }
+});
+
+test("AddProviderForm shows each model's preset and flags selected models without one", () => {
+  const draft = {
+    ...createProviderDraft([]),
+    catalogModelMetadata: {
+      "gpt-6.2-astra": {
+        contextWindow: 1_050_000,
+        pricing: { inputUsdPerMillionTokens: 8, outputUsdPerMillionTokens: 40 },
+        supportedReasoningLevels: [{ description: "Low", effort: "low" }, { description: "Max", effort: "max" }]
+      }
+    },
+    name: "Relay",
+    presetId: customProviderPresetId,
+    selectedModels: ["gpt-6.2-astra", "relay-internal"]
+  };
+  const html = renderToStaticMarkup(
+    React.createElement(AddProviderForm, {
+      activeStep: "models",
+      draft,
+      error: "",
+      mode: "add",
+      onChange: () => undefined,
+      probe: {
+        capabilities: [],
+        detectedProtocol: "openai_chat_completions" as const,
+        models: ["gpt-6.2-astra", "relay-internal"],
+        normalizedBaseUrl: "https://relay.invalid/v1",
+        protocols: []
+      },
+      probeLoading: false,
+      providers: []
+    })
+  );
+
+  assert.match(html, /Context 1\.05M · \$8 \/ \$40 · Reasoning Low–Max/);
+  assert.equal(html.match(/Not recognized/g)?.length, 1);
+  assert.match(html, /· 1 not recognized/);
 });

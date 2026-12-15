@@ -469,6 +469,7 @@ function providerModelMetadataForResolvedModel(
   return Object.entries(metadata).find(([model]) => model.trim().toLowerCase() === normalizedModel)?.[1] ??
     getProviderCatalogModels({
       baseUrl: resolved.provider.api_base_url,
+      models: [resolved.model],
       name: resolved.provider.name
     }).modelMetadata?.[resolved.model];
 }

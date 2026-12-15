@@ -374,7 +374,7 @@ async function resolveGatewayProviderProbe(request: GatewayProviderProbeRequest)
     : parsed.normalizedInputBaseUrl;
   const detectedProvider = detectProvider(protocolResults);
   const account = detectedProvider === "new-api" ? newApiKeyUsageAccountConfig(normalizedBaseUrl) : undefined;
-  const catalog = getProviderCatalogModels({ baseUrl: normalizedBaseUrl });
+  const catalog = getProviderCatalogModels({ baseUrl: normalizedBaseUrl, models: resolvedModelProbe.models });
 
   return {
     ...(account ? { account } : {}),

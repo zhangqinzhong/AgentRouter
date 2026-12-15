@@ -92,8 +92,8 @@ test("Pi profile config writes catalog token limits for known models", () => {
     const deepseek = models.find((model) => model.id === "DeepSeek/deepseek-v4-flash");
     const unknown = models.find((model) => model.id === "DeepSeek/unknown-model");
 
-    assert.equal(deepseek.contextWindow, 1_050_000);
-    assert.equal(deepseek.maxTokens, 1_048_576);
+    assert.equal(deepseek.contextWindow, 1_049_000);
+    assert.equal(deepseek.maxTokens, 393_216);
     assert.deepEqual(unknown, {
       id: "DeepSeek/unknown-model",
       name: "DeepSeek/unknown-model"
@@ -135,7 +135,7 @@ test("Pi profile config writes the updated catalog limits for GLM 5.3", () => {
     const glm = models.find((model) => model.id === "Zhipu AI (China) - Coding Plan/glm-5.3");
 
     assert.equal(glm?.contextWindow, 1_310_720);
-    assert.equal(glm?.maxTokens, 1_048_576);
+    assert.equal(glm?.maxTokens, 131_072);
   } finally {
     rmSync(root, { force: true, recursive: true });
   }

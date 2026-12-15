@@ -507,9 +507,21 @@ export type LocalAgentProviderProbeResult = {
 
 export type ProviderCatalogModelsRequest = {
   baseUrl?: string;
+  /** Models whose presets are wanted even when the provider itself is not in the catalog. */
+  models?: string[];
   name?: string;
   providerIds?: string[];
   providerPresetId?: string;
+};
+
+/** Where a model's catalog preset came from. */
+export type ProviderCatalogModelSource = {
+  /** The catalog record the preset was read from, e.g. "openai/gpt-6.2-astra". */
+  catalogModel: string;
+  /** "provider": the matched provider lists the model; "model": resolved from the model id alone. */
+  matchedBy: "model" | "provider";
+  provider: string;
+  providerName?: string;
 };
 
 export type ProviderCatalogModelsResult = {
@@ -517,6 +529,7 @@ export type ProviderCatalogModelsResult = {
   matchedBy?: "base-url" | "provider-id" | "provider-name";
   modelDisplayNames?: Record<string, string>;
   modelMetadata?: Record<string, ProviderModelMetadata>;
+  modelMetadataSources?: Record<string, ProviderCatalogModelSource>;
   models: string[];
   provider?: string;
   providerName?: string;

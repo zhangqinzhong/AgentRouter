@@ -4,7 +4,8 @@ import {
   buildClaudeAppGatewayInferenceModels,
   buildClaudeAppGatewayModelRoutes,
   inferClaudeAppGatewayTargetModel,
-  resolveClaudeAppGatewayRouteModel
+  resolveClaudeAppGatewayRouteModel,
+  stripClaudeAppGatewayOneMillionContextSuffix
 } from "@agentrouter/core/agents/claude-app/gateway-routes.ts";
 import {
   createClaudeCliBootstrapResponse,
@@ -170,7 +171,8 @@ test("Claude App discovery prioritizes the authenticated profile default model",
 
   assert.equal(inferClaudeAppGatewayTargetModel(config, { defaultTargetModel: profile.model }), "Provider-2/claude-sonnet-4-5");
   assert.equal(routes[0].targetModel, "Provider-2/claude-sonnet-4-5");
-  assert.equal(response.first_id, routes[0].id);
+  // The catalog lists Claude Sonnet 4.5 with a 1M window, so discovery may expose the [1m] variant first.
+  assert.equal(stripClaudeAppGatewayOneMillionContextSuffix(response.first_id), routes[0].id);
 
   const rewritten = prepareClaudeAppDiscoveredModelRequest(
     config,
@@ -406,9 +408,9 @@ test("Claude CLI bootstrap returns catalog-derived model configuration from mode
   assert.ok(route);
   assert.equal(option.id, `${route.id}[1m]`);
   assert.equal(option.model, `${route.id}[1m]`);
-  assert.equal(option.display_name, "Zhipu AI (China) - Coding Plan/GLM-5.2 (1M context)");
+  assert.equal(option.display_name, "Zhipu AI (China) - Coding Plan/GLM 5.2 (1M context)");
   assert.equal(option.max_input_tokens, 1_049_000);
-  assert.equal(option.max_tokens, 1_048_576);
+  assert.equal(option.max_tokens, 131_072);
   assert.equal(option.capabilities.context_window.max_input_tokens, 1_049_000);
   assert.equal(option.capabilities.context_management.max_input_tokens, 1_049_000);
   assert.equal(option.capabilities.context_window.supports_1m_context, true);

@@ -9,6 +9,7 @@ import {
 import { codexDefaultBaseUrl, readCodexLocalModelCatalog } from "@agentrouter/core/agents/local-providers/codex";
 import { localAgentProviderApiKey } from "@agentrouter/core/agents/local-providers/shared";
 import { normalizeProviderBaseUrl } from "@agentrouter/core/providers/url";
+import { getProviderCatalogModels } from "@agentrouter/core/providers/model-catalog";
 import { resolveUsageModelAttribution } from "@agentrouter/core/usage/model-attribution";
 import { filterModelIdsByAllowedModels } from "@agentrouter/core/profiles/model-allowlist";
 import { codexBaseInstructions } from "@agentrouter/core/agents/codex/base-instructions";
@@ -258,8 +259,14 @@ function codexModelCapabilityProfile(
   const supportsFusionWebSearch = codexVirtualModelSupportsFusionWebSearch(model, config);
   const metadataReasoningLevels = normalizeProviderReasoningLevels(providerModelMetadata?.supportedReasoningLevels);
   const documentedReasoning = documentedReasoningProfile(providerModel);
+  // Relays and models newer than the documented table fall back to the catalog preset,
+  // the same value the provider editor shows for an unconfigured model.
+  const catalogReasoningLevels = metadataReasoningLevels === undefined && documentedReasoning === undefined && provider
+    ? normalizeProviderReasoningLevels(catalogModelPresetFor(provider, providerModel)?.supportedReasoningLevels)
+    : undefined;
   const resolvedReasoningLevels = metadataReasoningLevels
     ?? documentedReasoning?.levels
+    ?? catalogReasoningLevels
     ?? [];
   const supportsReasoning = providerModelMetadata?.supportsReasoningSummaries
     ?? documentedReasoning?.supportsReasoning
@@ -348,6 +355,14 @@ function providerModelDescriptionFor(provider: GatewayProviderConfig, model: str
 
 function codexProviderModelMetadataFor(provider: GatewayProviderConfig, model: string): ProviderModelMetadata | undefined {
   return providerModelMetadataFor(provider, model) ?? localCodexModelMetadataFor(provider, model);
+}
+
+function catalogModelPresetFor(provider: GatewayProviderConfig, model: string): ProviderModelMetadata | undefined {
+  return getProviderCatalogModels({
+    baseUrl: providerBaseUrl(provider),
+    models: [model],
+    name: provider.name
+  }).modelMetadata?.[model];
 }
 
 function localCodexModelMetadataFor(provider: GatewayProviderConfig, model: string): ProviderModelMetadata | undefined {

@@ -1,6 +1,7 @@
 import { loadModelCatalogPayload } from "@agentrouter/core/models/catalog-file";
 import type { GatewayProviderConfig } from "@agentrouter/core/contracts/app";
 import { getProviderCatalogModels } from "@agentrouter/core/providers/model-catalog";
+import { CatalogModelKeyIndex } from "@agentrouter/core/models/catalog-model-key";
 
 const claudeCodeDefaultContextTokens = 200_000;
 let modelCatalogIndex: ModelCatalogIndex | undefined;
@@ -48,7 +49,7 @@ export type ModelCatalogEntry = {
 
 type ModelCatalogIndex = {
   byKey: Map<string, ModelCatalogEntry>;
-  byModelKey: Map<string, ModelCatalogEntry | undefined>;
+  byModelKey: CatalogModelKeyIndex<ModelCatalogEntry>;
   loadedFrom?: string;
 };
 
@@ -63,11 +64,7 @@ export function findModelCatalogEntry(model: string): ModelCatalogEntry | undefi
   }
 
   for (const key of candidates) {
-    const modelKey = modelCatalogLastSegmentKey(key);
-    if (!modelKey) {
-      continue;
-    }
-    const entry = index.byModelKey.get(modelKey);
+    const entry = index.byModelKey.find(key);
     if (entry) {
       return entry;
     }
@@ -229,14 +226,14 @@ function loadModelCatalogIndex(): ModelCatalogIndex {
 
   modelCatalogIndex = {
     byKey: new Map(),
-    byModelKey: new Map()
+    byModelKey: createModelCatalogKeyIndex()
   };
   return modelCatalogIndex;
 }
 
 function buildModelCatalogIndex(payload: unknown, loadedFrom: string): ModelCatalogIndex {
   const byKey = new Map<string, ModelCatalogEntry>();
-  const byModelKey = new Map<string, ModelCatalogEntry | undefined>();
+  const byModelKey = createModelCatalogKeyIndex();
   const models = isRecord(payload) && Array.isArray(payload.models) ? payload.models : [];
 
   for (const item of models) {
@@ -249,23 +246,17 @@ function buildModelCatalogIndex(payload: unknown, loadedFrom: string): ModelCata
       byKey.set(key, entry);
     }
 
-    const shortKeys = uniqueStrings([
-      entry.model ? normalizeModelCatalogToken(entry.model) : "",
-      ...entry.aliases.map((alias) => modelCatalogLastSegmentKey(normalizeModelCatalogKey(alias)))
-    ]);
-    for (const key of shortKeys) {
-      if (!key) {
-        continue;
-      }
-      if (byModelKey.has(key) && byModelKey.get(key) !== entry) {
-        byModelKey.set(key, undefined);
-      } else {
-        byModelKey.set(key, entry);
-      }
-    }
+    byModelKey.add([entry.model ?? "", ...entry.aliases], entry);
   }
 
   return { byKey, byModelKey, loadedFrom };
+}
+
+function createModelCatalogKeyIndex(): CatalogModelKeyIndex<ModelCatalogEntry> {
+  return new CatalogModelKeyIndex((entry) => ({
+    owner: entry.id.split("/")[0] ?? "",
+    providerCount: entry.providers?.length ?? 0
+  }));
 }
 
 function parseModelCatalogEntry(value: unknown): ModelCatalogEntry | undefined {

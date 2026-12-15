@@ -32,7 +32,9 @@ jobs:
           node-version: 22
       - name: Validate release plan and documents
         id: version
-        run: node build/verify-release-version.mjs
+        run: |
+          node build/verify-release-version.mjs
+          node build/check-model-catalog-age.mjs
 
       - name: Create release tag
         env:

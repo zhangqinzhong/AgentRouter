@@ -71,6 +71,41 @@ test("codex catalog treats unknown models as text-only while enabling apply_patc
   assert.equal(model.apply_patch_tool_type, "freeform");
 });
 
+test("codex catalog gives relay models the catalog's reasoning levels and image input", () => {
+  const model = catalogModelFor({
+    Providers: [
+      {
+        api_base_url: "https://relay.invalid/v1",
+        models: ["glm-5.4"],
+        name: "Relay",
+        type: "openai_chat_completions"
+      }
+    ]
+  }, "Relay/glm-5.4");
+
+  assert.ok(model.supported_reasoning_levels.length > 0);
+  assert.ok(model.supported_reasoning_levels.every((level) => level.effort !== "none"));
+  assert.deepEqual(model.input_modalities, ["text", "image"]);
+});
+
+test("codex catalog keeps configured reasoning levels over catalog presets", () => {
+  const model = catalogModelFor({
+    Providers: [
+      {
+        api_base_url: "https://relay.invalid/v1",
+        modelMetadata: {
+          "glm-5.4": { supportedReasoningLevels: [{ description: "High", effort: "high" }] }
+        },
+        models: ["glm-5.4"],
+        name: "Relay",
+        type: "openai_chat_completions"
+      }
+    ]
+  }, "Relay/glm-5.4");
+
+  assert.deepEqual(model.supported_reasoning_levels.map((level) => level.effort), ["high"]);
+});
+
 test("codex catalog publishes configured provider model descriptions", () => {
   const model = catalogModelFor({
     Providers: [
@@ -91,9 +126,9 @@ test("codex catalog publishes configured provider model descriptions", () => {
 test("codex catalog uses model catalog capabilities for known text models", () => {
   const model = catalogModelFor({
     Providers: [
-      { name: "deepseek", type: "openai_chat_completions", models: ["deepseek-chat"] }
+      { name: "deepseek", type: "openai_chat_completions", models: ["deepseek-v3-0324"] }
     ]
-  }, "deepseek/deepseek-chat");
+  }, "deepseek/deepseek-v3-0324");
 
   assert.deepEqual(model.input_modalities, ["text"]);
   assert.equal(model.supports_parallel_tool_calls, true);
@@ -108,9 +143,9 @@ test("codex catalog uses model catalog capabilities for known text models", () =
 test("codex catalog enables multimodal reasoning and search when provider protocol supports it", () => {
   const model = catalogModelFor({
     Providers: [
-      { name: "openrouter", type: "openai_responses", models: ["google/gemini-2.5-pro"] }
+      { name: "openrouter", type: "openai_responses", models: ["google/gemini-2.5-flash"] }
     ]
-  }, "openrouter/google/gemini-2.5-pro");
+  }, "openrouter/google/gemini-2.5-flash");
 
   assert.deepEqual(model.input_modalities, ["text", "image"]);
   assert.equal(model.supports_image_detail_original, true);
@@ -534,9 +569,9 @@ test("codex catalog enables native search for Gemini Interactions providers", ()
 test("codex catalog omits native search but enables apply_patch for non-GPT chat-completions models", () => {
   const model = catalogModelFor({
     Providers: [
-      { name: "openrouter", type: "openai_chat_completions", models: ["google/gemini-2.5-pro"] }
+      { name: "openrouter", type: "openai_chat_completions", models: ["google/gemini-2.5-flash"] }
     ]
-  }, "openrouter/google/gemini-2.5-pro");
+  }, "openrouter/google/gemini-2.5-flash");
 
   assert.deepEqual(model.input_modalities, ["text", "image"]);
   assert.equal(model.supports_parallel_tool_calls, true);

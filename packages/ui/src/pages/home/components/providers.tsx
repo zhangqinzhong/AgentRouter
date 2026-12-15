@@ -18,12 +18,14 @@ import {
   providerDisplayIcon, providerGlobalBaseUrlForProbe, providerModelDisplayName, providerModelDisplayTitle, providerProbeModelsForProtocol, providerProtocolOptions, providerSelectableProtocolsFromProbe, providerUsageFieldPatch, ProviderUsageFieldTarget, providerUsageMethodOptions, Search, SelectControl,
   RefreshCw, resolveProviderDeepLinkPreset, ShieldCheck, splitLines, Switch, Tabs, TabsList, TabsTrigger, Textarea, Toggle, translatedProviderProtocolLabel, translateOptions,
   translateProbeProtocolMessage, Trash2, uniqueProviderName, uniqueProviderProtocols, useAppErrorText, useAppText, useEffect, useMemo,
-  useRef, useState, X, isGatewayProviderEnabled, isPlainRecord
+  useRef, useState, X, isGatewayProviderEnabled, isPlainRecord,
+  effectiveProviderModelMetadata, loadProviderCatalogModelPresets, mergeModelMetadata, providerCatalogModelSourceLabel, providerModelPresetSummary,
+  useAppNumberLocale, type ProviderCatalogModelPresets
 } from "../shared/index";
 import { AnchoredPopover, ListboxOption, ListboxSearch, useAnchoredPopoverLayout, useDismiss } from "@/components/ui/listbox";
 import { Tooltip, TooltipPortal } from "@/components/ui/tooltip";
 import { providerUrlWithDefaultScheme } from "@agentrouter/core/providers/url";
-import type { ChromeLoginImportJob, LocalAgentProviderCandidate, OpenRouterProviderCatalogItem, OpenRouterProviderCatalogRequest, ProviderAccountHttpJsonConnectorConfig, ProviderAccountWebContentJsonConnectorConfig } from "@agentrouter/core/contracts/app";
+import type { ChromeLoginImportJob, LocalAgentProviderCandidate, OpenRouterProviderCatalogItem, OpenRouterProviderCatalogRequest, ProviderAccountHttpJsonConnectorConfig, ProviderAccountWebContentJsonConnectorConfig, ProviderCatalogModelSource, ProviderCatalogModelsRequest, ProviderModelMetadata } from "@agentrouter/core/contracts/app";
 import type { ReactNode } from "react";
 import { Spinner } from "@/components/ui/spinner";
 
@@ -2264,6 +2266,11 @@ export function AddProviderForm({
             <div className="sm:col-span-2">
               <ProviderModelPicker
                 catalogModels={providerProbeModelsForProtocol(probe, detectedProtocol)}
+                catalogRequest={{
+                  baseUrl: draft.baseUrl,
+                  name: draft.name,
+                  providerPresetId: draft.presetId
+                }}
                 defaults={draft.catalogModelMetadata}
                 displayNames={draft.modelDisplayNames}
                 loading={probeLoading}
@@ -3826,8 +3833,94 @@ const providerReasoningLevelOptions = [
   { description: "Ultra", effort: "ultra", label: "Ultra" }
 ] as const;
 
+function useProviderCatalogModelPresets(
+  request: Omit<ProviderCatalogModelsRequest, "models"> | undefined,
+  models: string[]
+): ProviderCatalogModelPresets {
+  const [presets, setPresets] = useState<ProviderCatalogModelPresets>({});
+  const requestKey = request
+    ? JSON.stringify([request.baseUrl ?? "", request.name ?? "", request.providerPresetId ?? "", models])
+    : "";
+  useEffect(() => {
+    if (!request || models.length === 0) {
+      setPresets({});
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void loadProviderCatalogModelPresets(request, models).then((result) => {
+        if (!cancelled) setPresets(result);
+      });
+    }, 150);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+    // requestKey captures every input the lookup depends on.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [requestKey]);
+  return presets;
+}
+
+function ModelPresetSummaryLine({ metadata }: { metadata?: ProviderModelMetadata }) {
+  const t = useAppText();
+  const locale = useAppNumberLocale();
+  const summary = providerModelPresetSummary(metadata, locale);
+  if (!summary) {
+    return null;
+  }
+  const reasoning = summary.reasoning?.map((effort) => t(reasoningEffortLabel(effort))).join("–");
+  const parts = [
+    summary.context ? `${t("Context")} ${summary.context}` : "",
+    summary.price ?? "",
+    reasoning ? `${t("Reasoning")} ${reasoning}` : ""
+  ].filter(Boolean);
+  return (
+    <span className="block truncate text-2xs leading-4 text-muted-foreground" title={t("Context · input / output price per 1M tokens · reasoning levels")}>
+      {parts.join(" · ")}
+    </span>
+  );
+}
+
+function ModelPresetSourceNote({ preset, source }: { preset?: ProviderModelMetadata; source?: ProviderCatalogModelSource }) {
+  const t = useAppText();
+  if (!preset) {
+    return (
+      <div className="text-2xs leading-4 text-muted-foreground">
+        {t("This model is not in the model catalog. Fill in the settings below, or leave them empty to let the client decide.")}
+      </div>
+    );
+  }
+  const sourceLabel = providerCatalogModelSourceLabel(source);
+  return (
+    <div className="space-y-0.5 text-2xs leading-4 text-muted-foreground">
+      <ModelPresetSummaryLine metadata={preset} />
+      {sourceLabel ? (
+        <span className="block truncate" title={sourceLabel}>
+          {t(source?.matchedBy === "model" ? "Preset from the model catalog entry" : "Preset from this provider's catalog entry")}: <span className="font-mono">{sourceLabel}</span>
+        </span>
+      ) : null}
+      <span className="block">{t("Empty fields use the preset. Change a value only when this provider differs.")}</span>
+    </div>
+  );
+}
+
+function reasoningEffortLabel(effort: string): string {
+  switch (effort) {
+    case "minimal": return "Minimal";
+    case "low": return "Low";
+    case "medium": return "Medium";
+    case "high": return "High";
+    case "xhigh": return "Extra high";
+    case "max": return "Max";
+    case "ultra": return "Ultra";
+    default: return effort;
+  }
+}
+
 function ProviderModelPicker({
   catalogModels,
+  catalogRequest,
   defaults,
   displayNames,
   loading = false,
@@ -3854,6 +3947,7 @@ function ProviderModelPicker({
   openRouterProviderCatalogRequest?: OpenRouterProviderCatalogRequest;
   query: string;
   selected: string[];
+  catalogRequest?: Omit<ProviderCatalogModelsRequest, "models">;
 }) {
   const t = useAppText();
   const [customModel, setCustomModel] = useState("");
@@ -3867,6 +3961,10 @@ function ProviderModelPicker({
   const sourceQuery = query.trim().toLowerCase();
   const matches = (model: string) => !sourceQuery || providerModelMatchesSearch(model, sourceQuery, displayNames);
   const visibleModels = [...customOnly, ...catalog].filter(matches);
+  const catalogPresets = useProviderCatalogModelPresets(catalogRequest, [...customOnly, ...catalog]);
+  // A probe or deep link that matched the provider itself wins over model-id presets.
+  const presetDefaults = mergeModelMetadata(catalogPresets.metadata, defaults);
+  const unrecognizedSelectedCount = selectedModels.filter((model) => !presetDefaults?.[model]).length;
   const trimmedCustomModel = customModel.trim();
   const customModelExists = selectedModels.some((model) => model.toLowerCase() === trimmedCustomModel.toLowerCase());
   const canAddCustomModel = Boolean(trimmedCustomModel && !customModelExists);
@@ -4011,8 +4109,10 @@ function ProviderModelPicker({
                   <span className="min-w-0 flex-1">
                     <span className={cn("block truncate text-caption", checked ? "font-medium text-foreground" : "text-foreground/90")}>{label}</span>
                     {label !== model ? <span className="block truncate font-mono text-2xs text-muted-foreground">{model}</span> : null}
+                    <ModelPresetSummaryLine metadata={effectiveProviderModelMetadata(presetDefaults?.[model], metadata?.[model])} />
                   </span>
                   {isCustom ? <Badge variant="outline">{t("Custom")}</Badge> : null}
+                  {checked && !presetDefaults?.[model] && !metadata?.[model] ? <Badge variant="outline">{t("Not recognized")}</Badge> : null}
                 </button>
               );
             })
@@ -4030,11 +4130,14 @@ function ProviderModelPicker({
           <ChevronRight className={cn("h-3.5 w-3.5 transition-transform", advancedOpen && "rotate-90")} />
           {t("Model pricing and capabilities")}
           {selectedModels.length > 0 ? <span className="tabular-nums">({selectedModels.length})</span> : null}
+          {unrecognizedSelectedCount > 0 ? (
+            <span className="tabular-nums">· {t("{count} not recognized").replace("{count}", unrecognizedSelectedCount.toLocaleString())}</span>
+          ) : null}
         </button>
         {advancedOpen && selectedModels.length > 0 ? (
           <div className="mt-2 max-h-[280px] overflow-y-auto">
             <ModelMetadataEditor
-              defaults={defaults}
+              defaults={presetDefaults}
               displayNames={displayNames}
               metadata={metadata}
               models={selectedModels}
@@ -4042,6 +4145,7 @@ function ProviderModelPicker({
               openRouterDiscountRouting={openRouterDiscountRouting}
               openRouterProviderCatalogRequest={openRouterProviderCatalogRequest}
               sourceModels={catalog}
+              sources={catalogPresets.sources}
             />
           </div>
         ) : null}
@@ -4365,7 +4469,8 @@ function ModelMetadataEditor({
   onRemoveModel,
   openRouterDiscountRouting = false,
   openRouterProviderCatalogRequest,
-  sourceModels
+  sourceModels,
+  sources
 }: {
   className?: string;
   defaults?: NonNullable<AddProviderDraft["catalogModelMetadata"]>;
@@ -4379,6 +4484,7 @@ function ModelMetadataEditor({
   openRouterDiscountRouting?: boolean;
   openRouterProviderCatalogRequest?: OpenRouterProviderCatalogRequest;
   sourceModels?: string[];
+  sources?: Record<string, ProviderCatalogModelSource>;
 }) {
   const t = useAppText();
   const normalizedModels = mergeProviderModelLists(models);
@@ -4620,7 +4726,8 @@ function ModelMetadataEditor({
                   <span className="min-w-0 flex-1 truncate text-caption font-medium" title={model}>{label}</span>
                   {!fromSource ? <Badge variant="secondary">{t("Custom model")}</Badge> : null}
                   {hasCustomDetails ? <Badge variant="secondary">{t("Custom")}</Badge> : null}
-                  {!hasCustomDetails && fromSource ? <Badge variant="outline">{t("Preset")}</Badge> : null}
+                  {!hasCustomDetails && modelDefaults ? <Badge variant="outline">{t("Preset")}</Badge> : null}
+                  {!hasCustomDetails && !modelDefaults ? <Badge variant="outline">{t("Not recognized")}</Badge> : null}
                 </button>
                 {onRemoveModel ? (
                   <Button
@@ -4642,6 +4749,7 @@ function ModelMetadataEditor({
                     <span className="block truncate text-label font-medium uppercase tracking-wide text-muted-foreground">{t("Model settings")}</span>
                     <span className="shrink-0 text-caption leading-5 text-muted-foreground/75">{t("Context, pricing, reasoning, Fast Mode, web search, and image")}</span>
                   </div>
+                  <ModelPresetSourceNote preset={modelDefaults} source={sources?.[model]} />
                   {openRouterDiscountRouting ? (
                     <div className="space-y-2">
                       <Label className="flex min-w-0 items-center gap-2 text-caption font-medium">
