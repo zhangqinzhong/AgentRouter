@@ -20,6 +20,11 @@ import { findProviderPresetByBaseUrl, providerApiKeySafetyIssue } from "@agentro
 import { getProviderCatalogModels } from "@agentrouter/core/providers/model-catalog";
 import { fetchWithSystemProxy } from "@agentrouter/core/proxy/system-proxy-fetch";
 import {
+  isCodexOauthReloginRequiredError,
+  refreshCodexOauthToken,
+  type CodexOauthTokenRefreshResult
+} from "@agentrouter/core/providers/codex-oauth-refresh";
+import {
   compactProviderUrl,
   parseProviderBaseUrl,
   providerBaseUrlForProtocol,
@@ -99,20 +104,10 @@ const failedProbeCacheMs = 10 * 1000;
 const maxProbeCacheEntries = 500;
 const codexOauthTokenEndpoint = "https://auth.openai.com/oauth/token";
 const codexOauthClientId = "app_EMoamEEZ73f0CkXaXp7hrann";
-const codexOauthDefaultScope = "openid profile email offline_access";
 const codexOauthRequiredScopes = ["api.connectors.read", "api.connectors.invoke"];
 const codexOauthDefaultTimeoutMs = 8_000;
-const codexProbeOauthCache = new Map<string, CodexProbeOauthRefreshResult>();
-const inFlightCodexProbeOauthRefreshes = new Map<string, Promise<CodexProbeOauthRefreshResult>>();
 const probeCache = new Map<string, ProbeCacheEntry>();
 const inFlightProbes = new Map<string, Promise<GatewayProviderProbeResult>>();
-
-type CodexProbeOauthRefreshResult = {
-  accessToken?: string;
-  accountId?: string;
-  expiresAtMs: number;
-  refreshToken?: string;
-};
 
 export async function probeGatewayProvider(request: GatewayProviderProbeRequest): Promise<GatewayProviderProbeResult> {
   pruneProbeCache();
@@ -153,8 +148,15 @@ export async function probeGatewayProvider(request: GatewayProviderProbeRequest)
 export async function probeGatewayProviderCandidates(
   request: GatewayProviderProbeCandidatesRequest
 ): Promise<GatewayProviderProbeCandidateResult | undefined> {
+  return (await probeGatewayProviderCandidatesWithSignInError(request)).result;
+}
+
+async function probeGatewayProviderCandidatesWithSignInError(
+  request: GatewayProviderProbeCandidatesRequest
+): Promise<{ result?: GatewayProviderProbeCandidateResult; signInError?: Error }> {
   const results: GatewayProviderProbeCandidateResult[] = [];
   const mode = request.mode ?? "protocols";
+  let signInError: Error | undefined;
 
   for (const candidate of request.candidates) {
     const protocols = request.protocols
@@ -175,12 +177,15 @@ export async function probeGatewayProviderCandidates(
         protocols
       });
       results.push({ candidate, probe });
-    } catch {
+    } catch (error) {
       // Keep probing later candidates; the UI still receives the best usable result.
+      if (isCodexOauthReloginRequiredError(error)) {
+        signInError ??= error;
+      }
     }
   }
 
-  return mergeProviderProbeCandidateResults(results);
+  return { result: mergeProviderProbeCandidateResults(results), signInError };
 }
 
 export async function checkGatewayProviderConnectivity(
@@ -193,7 +198,7 @@ export async function checkGatewayProviderConnectivity(
       const startedAtMs = Date.now();
       const startedAt = new Date(startedAtMs).toISOString();
       try {
-        const result = await probeGatewayProviderCandidates({
+        const { result, signInError } = await probeGatewayProviderCandidatesWithSignInError({
           apiKey: request.apiKey,
           candidates: request.candidates,
           forceRefresh: request.forceRefresh,
@@ -208,7 +213,7 @@ export async function checkGatewayProviderConnectivity(
             model,
             probe: undefined,
             report: {
-              message: "Request failed.",
+              message: signInError?.message || "Request failed.",
               model,
               protocols: [],
               supported: false
@@ -1205,13 +1210,12 @@ async function providerProbeCodexOauthRequest(
   codexOauth: Record<string, unknown>
 ): Promise<{ init: RequestInit; url: string }> {
   const requiredScopes = codexRequiredScopes(codexOauth.requiredScopes);
-  const scope = codexOauthScope(readString(codexOauth.scope), requiredScopes);
   let accessToken = readString(codexOauth.accessToken) || readString(codexOauth.access_token);
   let refreshToken = readString(codexOauth.refreshToken) || readString(codexOauth.refresh_token);
   let accountId = readString(codexOauth.accountId) || readString(codexOauth.account_id);
 
   if (refreshToken && shouldRefreshCodexProbeToken(accessToken, codexOauth, requiredScopes)) {
-    const refreshed = await refreshCodexProbeAccessToken(codexOauth, refreshToken, scope);
+    const refreshed = await refreshCodexProbeAccessToken(codexOauth, refreshToken);
     accessToken = refreshed.accessToken || accessToken;
     refreshToken = refreshed.refreshToken || refreshToken;
     accountId = refreshed.accountId || accountId;
@@ -1278,114 +1282,25 @@ function readStringArray(value: unknown): string[] {
 
 async function refreshCodexProbeAccessToken(
   codexOauth: Record<string, unknown>,
-  refreshToken: string,
-  scope: string
-): Promise<CodexProbeOauthRefreshResult> {
+  refreshToken: string
+): Promise<CodexOauthTokenRefreshResult> {
   const tokenEndpoint =
     readString(codexOauth.tokenEndpoint) ||
     readString(process.env.CODEX_REFRESH_TOKEN_URL_OVERRIDE) ||
     codexOauthTokenEndpoint;
   const clientId = readString(codexOauth.clientId) || codexOauthClientId;
-  const cacheKey = [
-    tokenEndpoint,
+  // `scope` stays a config field for compatibility, but the refresh request
+  // omits it like the official Codex client (CliRelay #1353).
+  const refreshed = await refreshCodexOauthToken({
     clientId,
-    scope,
-    hashSensitiveValue(refreshToken)
-  ].join("\n");
-  const now = Date.now();
-  const cached = codexProbeOauthCache.get(cacheKey);
-  if (cached?.accessToken && cached.expiresAtMs > now + 60_000) {
-    return cached;
-  }
-  const inFlight = inFlightCodexProbeOauthRefreshes.get(cacheKey);
-  if (inFlight) {
-    return inFlight;
-  }
-
-  const refresh = refreshCodexProbeAccessTokenUncached(codexOauth, refreshToken, scope, tokenEndpoint, clientId, now)
-    .finally(() => {
-      if (inFlightCodexProbeOauthRefreshes.get(cacheKey) === refresh) {
-        inFlightCodexProbeOauthRefreshes.delete(cacheKey);
-      }
-    });
-  inFlightCodexProbeOauthRefreshes.set(cacheKey, refresh);
-  return refresh;
-}
-
-async function refreshCodexProbeAccessTokenUncached(
-  codexOauth: Record<string, unknown>,
-  refreshToken: string,
-  scope: string,
-  tokenEndpoint: string,
-  clientId: string,
-  now: number
-): Promise<CodexProbeOauthRefreshResult> {
-  const timeoutMs = Math.max(1, Number(codexOauth.timeoutMs) || codexOauthDefaultTimeoutMs);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-
-  try {
-    const response = await fetchWithSystemProxy(tokenEndpoint, {
-      body: JSON.stringify({
-        client_id: clientId,
-        grant_type: "refresh_token",
-        refresh_token: refreshToken,
-        scope
-      }),
-      headers: {
-        "content-type": "application/json"
-      },
-      method: "POST",
-      signal: controller.signal
-    });
-    const text = await response.text();
-    const payload = parseJson(text);
-    if (!response.ok) {
-      throw new Error(`Codex OAuth token refresh returned HTTP ${response.status}${codexTokenRefreshErrorMessage(payload, text)}`);
-    }
-    if (!isRecord(payload)) {
-      throw new Error("Codex OAuth token refresh returned an invalid JSON payload.");
-    }
-
-    const accessToken = readString(payload.access_token) || readString(payload.accessToken);
-    if (!accessToken) {
-      throw new Error("Codex OAuth token refresh did not return an access token.");
-    }
-
-    const result = {
-      accessToken,
-      accountId: readString(payload.account_id) || readString(payload.accountId) || codexAccountIdFromToken(accessToken),
-      expiresAtMs: codexTokenExpiresAtMs(accessToken) ?? now + 30 * 60 * 1000,
-      refreshToken: readString(payload.refresh_token) || readString(payload.refreshToken) || refreshToken
-    };
-    codexProbeOauthCache.set([
-      tokenEndpoint,
-      clientId,
-      scope,
-      hashSensitiveValue(refreshToken)
-    ].join("\n"), result);
-    pruneCodexProbeOauthCache();
-    return result;
-  } catch (error) {
-    if (error instanceof Error && error.name === "AbortError") {
-      throw new Error(`Codex OAuth token refresh timed out after ${timeoutMs}ms.`);
-    }
-    throw error;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-function pruneCodexProbeOauthCache(): void {
-  if (codexProbeOauthCache.size <= maxProbeCacheEntries) {
-    return;
-  }
-  const oldestEntries = [...codexProbeOauthCache.entries()]
-    .sort(([, left], [, right]) => left.expiresAtMs - right.expiresAtMs)
-    .slice(0, codexProbeOauthCache.size - maxProbeCacheEntries);
-  for (const [key] of oldestEntries) {
-    codexProbeOauthCache.delete(key);
-  }
+    refreshToken,
+    timeoutMs: Math.max(1, Number(codexOauth.timeoutMs) || codexOauthDefaultTimeoutMs),
+    tokenEndpoint
+  });
+  return {
+    ...refreshed,
+    accountId: refreshed.accountId || codexAccountIdFromToken(refreshed.accessToken)
+  };
 }
 
 async function requestJson(url: string, init: RequestInit): Promise<FetchJsonResult> {
@@ -1967,13 +1882,6 @@ function codexRequiredScopes(value: unknown): string[] {
   return scopes.length > 0 ? scopes : [...codexOauthRequiredScopes];
 }
 
-function codexOauthScope(configuredScope: string | undefined, requiredScopes: string[]): string {
-  return uniqueStrings([
-    ...((configuredScope || codexOauthDefaultScope).split(/\s+/)),
-    ...requiredScopes
-  ]).join(" ");
-}
-
 function shouldRefreshCodexProbeToken(
   accessToken: string | undefined,
   codexOauth: Record<string, unknown>,
@@ -2062,15 +1970,6 @@ function codexJwtPayload(token: string | undefined): Record<string, unknown> | u
   } catch {
     return undefined;
   }
-}
-
-function codexTokenRefreshErrorMessage(payload: unknown, text: string): string {
-  const message = readPayloadMessage(payload);
-  if (message) {
-    return `: ${message}`;
-  }
-  const trimmed = text.trim();
-  return trimmed ? `: ${trimmed.slice(0, 500)}` : "";
 }
 
 function readBoolean(value: unknown): boolean | undefined {

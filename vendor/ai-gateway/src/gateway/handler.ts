@@ -6835,6 +6835,23 @@ async function dispatchUpstreamRequest(
     standardRequest
   );
   if (!retryPluginResult.ok) {
+    if (retryPluginResult.stage === 'provider_auth' && retryPluginResult.status === 401) {
+      // The credentials cannot be renewed; report that instead of the bare 401.
+      context.request.log.warn(
+        {
+          provider: context.targetProvider,
+          providerName: context.targetProviderConfig?.name,
+          sourceAdapterKey: context.sourceAdapterKey,
+          details: retryPluginResult.message
+        },
+        'Provider auth needs a new sign-in after upstream 401.'
+      );
+      await cancelResponseBody(initialUpstreamResponse.value);
+      return {
+        ...retryPluginResult,
+        upstreamRequest: initialUpstreamRequest
+      };
+    }
     context.request.log.warn(
       {
         provider: context.targetProvider,
@@ -7132,8 +7149,12 @@ async function applyProviderRequestPlugins(
           return {
             ok: false,
             stage: 'provider_auth',
-            status: 400,
-            message: `Provider plugin "${plugin.key}" auth failed: ${result.error}`
+            status: result.status ?? 400,
+            // A plugin that sets a status reports an error meant for the client.
+            message:
+              result.status !== undefined
+                ? result.error
+                : `Provider plugin "${plugin.key}" auth failed: ${result.error}`
           };
         }
 

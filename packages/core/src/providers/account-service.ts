@@ -22,6 +22,7 @@ import { pluginService } from "@agentrouter/core/plugins/service";
 import { getUsageTotalsSince } from "@agentrouter/core/usage/store";
 import { findProviderPresetByBaseUrl, providerEndpointCanReceiveProviderApiKey } from "@agentrouter/core/providers/presets/index";
 import { fetchWithSystemProxy } from "@agentrouter/core/proxy/system-proxy-fetch";
+import { refreshCodexOauthToken } from "@agentrouter/core/providers/codex-oauth-refresh";
 import { normalizeProviderBaseUrl, providerUrlWithDefaultScheme } from "@agentrouter/core/providers/url";
 import { fetchProviderAccountWebContentJson } from "@agentrouter/core/providers/account-webcontent";
 import { isGatewayProviderEnabled } from "@agentrouter/core/contracts/app";
@@ -115,7 +116,6 @@ const codexOauthTokenEndpoint = "https://auth.openai.com/oauth/token";
 const codexOauthClientId = "app_EMoamEEZ73f0CkXaXp7hrann";
 const codexOauthDefaultTimeoutMs = 8_000;
 const cache = new Map<string, CacheEntry>();
-const codexOauthCache = new Map<string, CodexOauthRefreshResult>();
 const inFlightRefreshes = new Map<string, Promise<ProviderAccountSnapshot | undefined>>();
 let cacheGeneration = 0;
 
@@ -1661,101 +1661,24 @@ async function refreshCodexAccountToken(
     readString(process.env.CODEX_REFRESH_TOKEN_URL_OVERRIDE) ||
     codexOauthTokenEndpoint;
   const clientId = readString(codexOauth.clientId) || codexOauthClientId;
-  const scope = codexOauthScope(readString(codexOauth.scope), codexRequiredScopes(codexOauth.requiredScopes));
-  const cacheKey = [
-    tokenEndpoint,
+  // `scope` stays a config field for compatibility, but the refresh request
+  // omits it like the official Codex client (CliRelay #1353).
+  const refreshed = await refreshCodexOauthToken({
     clientId,
-    scope,
-    hashSensitiveValue(refreshToken)
-  ].join("\n");
-  const cached = codexOauthCache.get(cacheKey);
-  const now = Date.now();
-  if (cached?.accessToken && cached.expiresAtMs > now + 60_000) {
-    return cached;
-  }
-
-  const timeoutMs = normalizeCodexOauthTimeout(codexOauth.timeoutMs);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const response = await fetchWithSystemProxy(tokenEndpoint, {
-      body: JSON.stringify({
-        client_id: clientId,
-        grant_type: "refresh_token",
-        refresh_token: refreshToken,
-        scope
-      }),
-      headers: {
-        "content-type": "application/json"
-      },
-      method: "POST",
-      signal: controller.signal
-    });
-    const text = await response.text();
-    const payload = parseJsonRecord(text);
-    if (!response.ok) {
-      throw new Error(`Codex OAuth token refresh returned HTTP ${response.status}${tokenRefreshErrorMessage(payload, text)}`);
-    }
-    const accessToken = readString(payload?.access_token) || readString(payload?.accessToken);
-    if (!accessToken) {
-      throw new Error("Codex OAuth token refresh did not return an access token.");
-    }
-    const idToken = readString(payload?.id_token) || readString(payload?.idToken);
-    const claims = codexTokenClaims(accessToken) ?? codexTokenClaims(idToken);
-    const result: CodexOauthRefreshResult = {
-      accessToken,
-      accountId: readString(payload?.account_id) || readString(payload?.accountId) || claims?.accountId,
-      expiresAtMs: codexTokenExpiresAtMs(accessToken) ?? now + 30 * 60 * 1000,
-      idToken,
-      isFedrampAccount: claims?.isFedrampAccount,
-      refreshToken: readString(payload?.refresh_token) || readString(payload?.refreshToken) || refreshToken,
-      scope: readString(payload?.scope) || readString(payload?.scopes)
-    };
-    codexOauthCache.set(cacheKey, result);
-    return result;
-  } catch (error) {
-    if (error instanceof Error && error.name === "AbortError") {
-      throw new Error(`Codex OAuth token refresh timed out after ${timeoutMs}ms.`);
-    }
-    throw error;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-function codexOauthScope(configuredScope: string | undefined, requiredScopes: string[]): string {
-  const scopes = new Set<string>();
-  for (const scope of (configuredScope || "openid profile email offline_access").split(/\s+/)) {
-    if (scope.trim()) {
-      scopes.add(scope.trim());
-    }
-  }
-  for (const scope of requiredScopes) {
-    scopes.add(scope);
-  }
-  return [...scopes].join(" ");
+    refreshToken,
+    timeoutMs: normalizeCodexOauthTimeout(codexOauth.timeoutMs),
+    tokenEndpoint
+  });
+  const claims = codexTokenClaims(refreshed.accessToken) ?? codexTokenClaims(refreshed.idToken);
+  return {
+    ...refreshed,
+    accountId: refreshed.accountId || claims?.accountId,
+    isFedrampAccount: claims?.isFedrampAccount
+  };
 }
 
 function normalizeCodexOauthTimeout(value: unknown): number {
   return Math.max(1, Number.isFinite(value) ? Number(value) : codexOauthDefaultTimeoutMs);
-}
-
-function parseJsonRecord(text: string): Record<string, unknown> | undefined {
-  try {
-    const payload = JSON.parse(text) as unknown;
-    return isRecord(payload) ? payload : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function tokenRefreshErrorMessage(payload: Record<string, unknown> | undefined, text: string): string {
-  const message =
-    readString(payload?.error_description) ||
-    readString(payload?.error) ||
-    readString(payload?.message) ||
-    readableResponseSnippet(text);
-  return message ? `: ${message}` : "";
 }
 
 function codexAccessTokenExpired(token: string | undefined): boolean {

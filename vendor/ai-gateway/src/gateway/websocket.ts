@@ -178,7 +178,12 @@ export function registerGatewayResponsesWebSocketRoute(
           },
           'Gateway responses websocket provider plugin auth failed.'
         );
-        downstreamSocket.close(1011, `Failed to init upstream websocket: ${upstreamRequestResult.error}`);
+        downstreamSocket.close(
+          1011,
+          upstreamRequestResult.status !== undefined
+            ? upstreamRequestResult.error
+            : `Failed to init upstream websocket: ${upstreamRequestResult.error}`
+        );
         return;
       }
 
@@ -807,7 +812,10 @@ async function applyWebSocketProviderRequestPlugins(
         standardRequest: undefined
       });
       if (!result.ok) {
-        return err(`Provider plugin "${plugin.key}" auth failed: ${result.error}`);
+        // A plugin that sets a status reports an error meant for the client.
+        return result.status !== undefined
+          ? result
+          : err(`Provider plugin "${plugin.key}" auth failed: ${result.error}`);
       }
 
       upstreamRequest = result.value;

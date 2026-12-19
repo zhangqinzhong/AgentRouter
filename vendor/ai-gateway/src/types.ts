@@ -1229,7 +1229,9 @@ export interface ProviderPlugin {
 
 export type Result<T> =
   | { ok: true; value: T }
-  | { ok: false; error: string };
+  // `status`, when set, is the HTTP status to report and `error` is shown to
+  // the client as written (for example a sign-in that must be renewed).
+  | { ok: false; error: string; status?: number };
 
 export function ok<T>(value: T): Result<T> {
   return { ok: true, value };

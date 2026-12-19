@@ -317,9 +317,48 @@ test("Codex local account credential refreshes when only a refresh token is avai
   assert.deepEqual(JSON.parse(requestBody), {
     client_id: "app_EMoamEEZ73f0CkXaXp7hrann",
     grant_type: "refresh_token",
-    refresh_token: "refresh-only",
-    scope: "openid profile email offline_access"
+    refresh_token: "refresh-only"
   });
+});
+
+test("Codex local account credential asks for codex login once the refresh token is rejected", async (t) => {
+  useTemporaryCodexHome(t, "ar-codex-account-rejected-refresh-");
+  let refreshCalls = 0;
+  const previousFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    refreshCalls += 1;
+    return new Response(JSON.stringify({ error: "invalid_grant", error_description: "Refresh token is invalid." }), {
+      headers: { "content-type": "application/json" },
+      status: 400
+    });
+  };
+  t.after(() => {
+    globalThis.fetch = previousFetch;
+  });
+  const plugin = {
+    codexOauth: {
+      accessToken: jwt({ exp: Math.floor(Date.now() / 1000) - 600 }),
+      refreshToken: "refresh-rejected-account",
+      tokenEndpoint: "http://127.0.0.1/oauth/token"
+    },
+    key: "ar-local-agent-codex-api-codex-oauth",
+    providerName: "Codex API"
+  };
+
+  await assert.rejects(localCodexAccountCredentialForTest(plugin), /Run `codex login` again\./);
+  await assert.rejects(localCodexAccountCredentialForTest(plugin), /Run `codex login` again\./);
+  assert.equal(refreshCalls, 1);
+
+  const validAccessToken = jwt({
+    "https://api.openai.com/auth": { chatgpt_account_id: "acct-still-valid" },
+    exp: Math.floor(Date.now() / 1000) + 3600
+  });
+  const credential = await localCodexAccountCredentialForTest({
+    ...plugin,
+    codexOauth: { ...plugin.codexOauth, accessToken: validAccessToken, forceRefresh: true }
+  });
+  assert.equal(credential.apiKey, validAccessToken);
+  assert.equal(refreshCalls, 1);
 });
 
 test("Codex local account credential matches internal provider plugin names", async (t) => {

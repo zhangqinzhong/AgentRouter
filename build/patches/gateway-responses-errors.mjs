@@ -1,4 +1,5 @@
 import {patchGatewayNonJsonResponse} from './gateway-non-json.mjs';
+import {patchGatewayCodexOauthRefresh} from './gateway-codex-oauth-refresh.mjs';
 import ts from 'typescript';
 import {readFile} from 'node:fs/promises';
 import path from 'node:path';
@@ -85,11 +86,21 @@ export function patchGatewayResponsesErrors(source) {
 
 export function gatewayResponsesErrorsPlugin(packageRoot){
   const targets=new Set(['dist/index.js','src/gateway/handler.ts'].map(p=>path.resolve(packageRoot,p)));
+  const sourcePlugins=path.resolve(packageRoot,'src/provider/plugins.ts');
   return {name:'gateway-responses-error-semantics',setup(build){
+    build.onStart(async()=>{
+      // Source checkouts are not patched for Codex OAuth refresh; they must carry the fix themselves.
+      const source=await readFile(sourcePlugins,'utf8').catch(()=>undefined);
+      if(source!==undefined&&!source.includes('codexOauthRejectedRefreshTokens'))return {warnings:[{text:`ai-gateway source at ${packageRoot} lacks the Codex OAuth refresh fix (see vendor/ai-gateway/src/provider/plugins.ts).`}]};
+    });
     build.onLoad({filter:/\.(?:js|ts)$/},async args=>{
       if(!targets.has(path.resolve(args.path)))return;
       const patched=patchGatewayResponsesErrors(await readFile(args.path,'utf8'));
-      return {contents:patchGatewayNonJsonResponse(patched.contents),loader:args.path.endsWith('.ts')?'ts':'js',resolveDir:path.dirname(args.path)};
+      let contents=patchGatewayNonJsonResponse(patched.contents);
+      // The Codex OAuth refresh code lives in the packaged bundle; a gateway
+      // source checkout carries it in src/provider/plugins.ts instead.
+      if(args.path.endsWith('.js'))contents=patchGatewayCodexOauthRefresh(contents);
+      return {contents,loader:args.path.endsWith('.ts')?'ts':'js',resolveDir:path.dirname(args.path)};
     });
   }};
 }

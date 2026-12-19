@@ -517,11 +517,57 @@ test("connectivity probe refreshes Codex OAuth plugin auth", async (t) => {
   assert.deepEqual(calls[0]?.body, {
     client_id: "app_EMoamEEZ73f0CkXaXp7hrann",
     grant_type: "refresh_token",
-    refresh_token: "refresh-current",
-    scope: "openid profile email offline_access"
+    refresh_token: "refresh-current"
   });
   assert.equal(calls[1]?.authorization, `Bearer ${accessToken}`);
   assert.equal(calls[1]?.chatgptAccountId, "acct-refreshed");
+});
+
+test("connectivity probe asks for codex login when the Codex refresh token is rejected", async (t) => {
+  const previousFetch = globalThis.fetch;
+  const paths = [];
+  globalThis.fetch = async (input) => {
+    const url = new URL(String(input));
+    paths.push(url.pathname);
+    if (url.pathname === "/oauth/token") {
+      return new Response(JSON.stringify({ error: "unauthorized" }), {
+        headers: { "content-type": "application/json" },
+        status: 401
+      });
+    }
+    return new Response(JSON.stringify({ error: { message: "Unexpected request" } }), { status: 404 });
+  };
+  t.after(() => {
+    globalThis.fetch = previousFetch;
+  });
+  const check = () => checkGatewayProviderConnectivity({
+    apiKey: "ar-local-agent-login",
+    candidates: [{
+      baseUrl: "http://127.0.0.1:49127/codex",
+      name: "Rejected Codex",
+      protocols: ["openai_responses"],
+      source: "custom"
+    }],
+    forceRefresh: true,
+    models: ["gpt-5-codex"],
+    providerPlugins: [{
+      codexOauth: {
+        refreshToken: "refresh-rejected-probe",
+        tokenEndpoint: "http://127.0.0.1:49127/oauth/token"
+      },
+      key: "ar-local-agent-rejected-codex-oauth",
+      providerName: "Rejected Codex"
+    }],
+    protocols: ["openai_responses"]
+  });
+
+  const first = await check();
+  const second = await check();
+
+  assert.equal(first.passed.length, 0);
+  assert.match(JSON.stringify(first.failed), /Run `codex login` again\./);
+  assert.match(JSON.stringify(second.failed), /Run `codex login` again\./);
+  assert.deepEqual(paths, ["/oauth/token"]);
 });
 
 test("connectivity probe applies Codex request defaults for OAuth plugins", async (t) => {
@@ -671,6 +717,79 @@ test("connectivity probe prefers live Codex auth over saved OAuth plugin tokens"
   assert.equal(calls[0]?.authorization, `Bearer ${liveToken}`);
   assert.equal(calls[0]?.chatgptAccountId, "acct-live-file");
   assert.equal(calls[0]?.body?.max_output_tokens, undefined);
+});
+
+test("connectivity probe picks up a new codex login after a rejected refresh token without recompiling", async (t) => {
+  useTemporaryCodexHome(t, "ar-codex-probe-relogin-");
+  const previousFetch = globalThis.fetch;
+  const authFile = path.join(process.env.AR_INTERNAL_HOME_DIR, ".codex", "auth.json");
+  const expired = jwt({ exp: Math.floor(Date.now() / 1000) - 600, scope: "api.connectors.read api.connectors.invoke" });
+  const fresh = jwt({ exp: Math.floor(Date.now() / 1000) + 3600, scope: "api.connectors.read api.connectors.invoke" });
+  const writeAuth = (tokens) => {
+    fs.mkdirSync(path.dirname(authFile), { recursive: true });
+    fs.writeFileSync(authFile, JSON.stringify({ tokens }));
+  };
+  const refreshTokens = [];
+  const authorizations = [];
+  writeAuth({ access_token: expired, account_id: "acct-relogin", refresh_token: "refresh-before-login" });
+
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/oauth/token") {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      refreshTokens.push(body.refresh_token);
+      return new Response(JSON.stringify({ error: { code: "refresh_token_reused" } }), {
+        headers: { "content-type": "application/json" },
+        status: 400
+      });
+    }
+    if (url.toString() === "https://chatgpt.com/backend-api/codex/responses") {
+      const authorization = new Headers(init?.headers).get("authorization");
+      authorizations.push(authorization);
+      const ok = authorization === `Bearer ${fresh}`;
+      return new Response(JSON.stringify(ok ? { id: "ok" } : { error: { message: "Unauthorized" } }), {
+        headers: { "content-type": "application/json" },
+        status: ok ? 200 : 401
+      });
+    }
+    return new Response(JSON.stringify({ error: { message: "Unexpected request" } }), { status: 404 });
+  };
+  t.after(() => {
+    globalThis.fetch = previousFetch;
+  });
+  // The compiled plugin keeps the tokens from before the new sign-in.
+  const check = () => checkGatewayProviderConnectivity({
+    apiKey: "ar-local-agent-login",
+    candidates: [{
+      baseUrl: "https://chatgpt.com/backend-api/codex",
+      name: "Codex API",
+      protocols: ["openai_responses"],
+      source: "custom"
+    }],
+    forceRefresh: true,
+    models: ["gpt-5-codex"],
+    providerPlugins: [{
+      codexOauth: {
+        accessToken: expired,
+        accountId: "acct-relogin",
+        refreshToken: "refresh-before-login"
+      },
+      key: "ar-local-agent-codex-api-codex-oauth",
+      providerName: "Codex API"
+    }],
+    protocols: ["openai_responses"]
+  });
+
+  const before = await check();
+  assert.equal(before.passed.length, 0);
+  assert.match(JSON.stringify(before.failed), /Run `codex login` again\./);
+
+  writeAuth({ access_token: fresh, account_id: "acct-relogin", refresh_token: "refresh-after-login" });
+  const after = await check();
+  assert.equal(after.passed.length, 1);
+  assert.equal(after.failed.length, 0);
+  assert.deepEqual(refreshTokens, ["refresh-before-login"]);
+  assert.deepEqual(authorizations, [`Bearer ${fresh}`]);
 });
 
 test("connectivity probe shares concurrent Codex OAuth refreshes", async (t) => {

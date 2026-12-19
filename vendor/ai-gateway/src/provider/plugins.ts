@@ -26,6 +26,28 @@ const codexOauthAccountHeader = 'ChatGPT-Account-ID';
 const codexOauthDefaultInstructions = 'You are a helpful assistant.';
 const codexCredentialEncryptionAlgorithm = 'aes-256-gcm';
 const codexCredentialEncryptedPrefix = 'enc:v1:';
+const codexOauthReloginMessage = 'Codex sign-in has expired or was revoked. Run `codex login` again.';
+// OpenAI token-endpoint error codes for a refresh token that can never work
+// again (CliRelay v0.7.0 #1346/#1353, matching codex-rs).
+const codexOauthPermanentRefreshErrorCodes = [
+  'refresh_token_reused',
+  'invalid_refresh_token',
+  'refresh_token_invalidated',
+  'refresh_token_expired',
+  'invalid_grant',
+  'token_revoked',
+  'account_deactivated',
+  'app_session_terminated',
+  'invalid_client',
+  'unauthorized_client',
+  'access_denied',
+  'invalid_scope',
+  'token has been revoked',
+  'token has been expired'
+];
+const codexOauthMaxRememberedRefreshTokens = 500;
+const codexOauthMaxRotationHops = 3;
+const codexOauthUninspectableTokenReuseMs = 60_000;
 
 interface DistributedCredentialEncryptionConfig {
   keyBytes: Buffer;
@@ -93,7 +115,23 @@ interface CodexOauthTokenRefreshResult {
   scope?: string;
 }
 
+type CodexOauthTokenRefreshOutcome =
+  | { ok: true; value: CodexOauthTokenRefreshResult }
+  | { ok: false; error: string; permanent: boolean };
+
+interface CodexOauthCompletedRefresh {
+  result: CodexOauthTokenRefreshResult;
+  completedAtMs: number;
+}
+
 const codexOauthStateStore = new Map<string, CodexOauthStoredState>();
+// Refresh tokens are single-use. These maps are keyed by a digest of the token
+// endpoint, client id and refresh token: concurrent refreshes share one request,
+// an exchanged token is never sent again, and a rejected token is remembered
+// until a different refresh token (a new sign-in) shows up.
+const codexOauthRefreshesInFlight = new Map<string, Promise<CodexOauthTokenRefreshOutcome>>();
+const codexOauthCompletedRefreshes = new Map<string, CodexOauthCompletedRefresh>();
+const codexOauthRejectedRefreshTokens = new Map<string, number>();
 
 export function syncProviderPluginsFromConfig(
   registry: ProviderPluginRegistry,
@@ -179,6 +217,9 @@ export function updateDistributedCredentialEncryption(input?: {
 
 export async function closeCodexOauthStateStore(): Promise<void> {
   codexOauthStateStore.clear();
+  codexOauthRefreshesInFlight.clear();
+  codexOauthCompletedRefreshes.clear();
+  codexOauthRejectedRefreshTokens.clear();
 }
 
 function buildConfiguredProviderPlugin(config: ProviderPluginConfig): ProviderPlugin {
@@ -371,7 +412,22 @@ async function applyCodexOauthAuthentication(
     refreshToken,
     accountId
   };
-  const storedState = readCodexOauthState(section, resolveContext, cacheScope);
+  let storedState = readCodexOauthState(section, resolveContext, cacheScope);
+  if (
+    storedState?.refreshToken &&
+    refreshToken &&
+    storedState.refreshToken !== refreshToken &&
+    isCodexOauthRefreshTokenRejected(codexOauth, storedState.refreshToken) &&
+    !isCodexOauthRefreshTokenRejected(codexOauth, refreshToken)
+  ) {
+    // The remembered credentials were rejected, but the configured ones come
+    // from a newer sign-in: start over from those.
+    logCodexOauthEvent(context, 'info', 'Codex OAuth stored credentials were rejected; using configured credentials.', {
+      section
+    });
+    clearCodexOauthState(section, resolveContext, cacheScope);
+    storedState = undefined;
+  }
   if (storedState) {
     accessToken = storedState.accessToken || accessToken;
     refreshToken = storedState.refreshToken || refreshToken;
@@ -421,7 +477,9 @@ async function applyCodexOauthAuthentication(
   });
 
   if (shouldRefresh && refreshToken) {
-    const refreshedTokens = await requestCodexOauthTokenRefresh(section, codexOauth, refreshToken, context);
+    const refreshedTokens = await requestCodexOauthTokenRefresh(section, codexOauth, refreshToken, context, {
+      staleAccessToken: context.forceCodexOauthRefreshOnce ? accessToken : undefined
+    });
     if (refreshedTokens.ok) {
       accessToken = refreshedTokens.value.accessToken || accessToken;
       refreshToken = refreshedTokens.value.refreshToken || refreshToken;
@@ -441,12 +499,26 @@ async function applyCodexOauthAuthentication(
         refreshToken,
         accountId
       });
-    } else if (!accessToken && codexOauth.required) {
-      logCodexOauthEvent(context, 'warn', 'Codex OAuth token refresh failed and access token is required.', {
-        section,
-        reason: refreshedTokens.error
-      });
-      return refreshedTokens;
+    } else {
+      // A still-valid access token keeps working after a rejected refresh
+      // (for example a lost refresh race); an expired one, or one the
+      // upstream just answered with 401, cannot.
+      const accessTokenUsable =
+        Boolean(accessToken) && !tokenAnalysis?.isExpired && !context.forceCodexOauthRefreshOnce;
+      if (refreshedTokens.permanent && !accessTokenUsable && (codexOauth.required || context.forceCodexOauthRefreshOnce)) {
+        logCodexOauthEvent(context, 'warn', 'Codex OAuth refresh token was rejected; sign-in is required.', {
+          section,
+          reason: refreshedTokens.error
+        });
+        return { ok: false, error: codexOauthReloginMessage, status: 401 };
+      }
+      if (!accessToken && codexOauth.required) {
+        logCodexOauthEvent(context, 'warn', 'Codex OAuth token refresh failed and access token is required.', {
+          section,
+          reason: refreshedTokens.error
+        });
+        return err(refreshedTokens.error);
+      }
     }
   }
 
@@ -543,8 +615,131 @@ async function requestCodexOauthTokenRefresh(
   section: string,
   codexOauth: ProviderPluginCodexOAuthConfig,
   refreshToken: string,
+  context: PluginValueResolveContext,
+  options: { staleAccessToken?: string },
+  rotationHop = 0
+): Promise<CodexOauthTokenRefreshOutcome> {
+  const key = codexOauthRefreshTokenKey(codexOauth, refreshToken);
+  if (codexOauthRejectedRefreshTokens.has(key)) {
+    logCodexOauthEvent(context, 'info', 'Codex OAuth refresh token was rejected earlier; not sending it again.', {
+      section
+    });
+    return { ok: false, error: `${section} refresh token was rejected by the token endpoint.`, permanent: true };
+  }
+
+  const completed = codexOauthCompletedRefreshes.get(key);
+  if (completed) {
+    if (isCompletedCodexOauthRefreshReusable(completed, options.staleAccessToken)) {
+      logCodexOauthEvent(context, 'info', 'Codex OAuth refresh token was already exchanged; reusing the result.', {
+        section
+      });
+      return { ok: true, value: completed.result };
+    }
+    const rotatedRefreshToken = normalizeTokenValue(completed.result.refreshToken);
+    if (rotatedRefreshToken && rotatedRefreshToken !== refreshToken && rotationHop < codexOauthMaxRotationHops) {
+      // The token is spent; continue from the one it was rotated to.
+      const next = await requestCodexOauthTokenRefresh(
+        section,
+        codexOauth,
+        rotatedRefreshToken,
+        context,
+        options,
+        rotationHop + 1
+      );
+      if (next.ok) {
+        rememberCodexOauthCompletedRefresh(key, next.value);
+      }
+      return next;
+    }
+  }
+
+  const inFlight = codexOauthRefreshesInFlight.get(key);
+  if (inFlight) {
+    logCodexOauthEvent(context, 'info', 'Codex OAuth token refresh already in flight; waiting for it.', {
+      section
+    });
+    return inFlight;
+  }
+
+  const exchange = exchangeCodexOauthRefreshToken(section, codexOauth, refreshToken, context)
+    .then((outcome) => {
+      if (outcome.ok) {
+        rememberCodexOauthCompletedRefresh(key, outcome.value);
+      } else if (outcome.permanent) {
+        codexOauthCompletedRefreshes.delete(key);
+        codexOauthRejectedRefreshTokens.set(key, Date.now());
+        pruneOldestEntries(codexOauthRejectedRefreshTokens);
+      }
+      return outcome;
+    })
+    .finally(() => {
+      if (codexOauthRefreshesInFlight.get(key) === exchange) {
+        codexOauthRefreshesInFlight.delete(key);
+      }
+    });
+  codexOauthRefreshesInFlight.set(key, exchange);
+  return exchange;
+}
+
+function isCodexOauthRefreshTokenRejected(
+  codexOauth: ProviderPluginCodexOAuthConfig,
+  refreshToken: string
+): boolean {
+  return codexOauthRejectedRefreshTokens.has(codexOauthRefreshTokenKey(codexOauth, refreshToken));
+}
+
+function codexOauthRefreshTokenKey(codexOauth: ProviderPluginCodexOAuthConfig, refreshToken: string): string {
+  return createHash('sha256')
+    .update([codexOauth.tokenEndpoint, codexOauth.clientId, refreshToken].join('\n'))
+    .digest('hex');
+}
+
+function isCompletedCodexOauthRefreshReusable(
+  completed: CodexOauthCompletedRefresh,
+  staleAccessToken: string | undefined
+): boolean {
+  const accessToken = normalizeTokenValue(completed.result.accessToken);
+  if (!accessToken || accessToken === staleAccessToken) {
+    return false;
+  }
+  const exp = decodeJwtPayload(accessToken)?.exp;
+  if (typeof exp === 'number' && Number.isFinite(exp)) {
+    return exp * 1000 > Date.now() + codexOauthTokenRefreshSkewSeconds * 1000;
+  }
+  return Date.now() - completed.completedAtMs < codexOauthUninspectableTokenReuseMs;
+}
+
+function rememberCodexOauthCompletedRefresh(key: string, result: CodexOauthTokenRefreshResult): void {
+  codexOauthCompletedRefreshes.delete(key);
+  codexOauthCompletedRefreshes.set(key, { result, completedAtMs: Date.now() });
+  pruneOldestEntries(codexOauthCompletedRefreshes);
+}
+
+function pruneOldestEntries(map: Map<string, unknown>): void {
+  while (map.size > codexOauthMaxRememberedRefreshTokens) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) {
+      return;
+    }
+    map.delete(oldest);
+  }
+}
+
+function isPermanentCodexOauthRefreshFailure(status: number, responseText: string): boolean {
+  // Matching codex-rs, any 401 from the token endpoint rejects the session.
+  if (status === 401) {
+    return true;
+  }
+  const raw = responseText.toLowerCase();
+  return codexOauthPermanentRefreshErrorCodes.some((code) => raw.includes(code));
+}
+
+async function exchangeCodexOauthRefreshToken(
+  section: string,
+  codexOauth: ProviderPluginCodexOAuthConfig,
+  refreshToken: string,
   context: PluginValueResolveContext
-): Promise<Result<CodexOauthTokenRefreshResult>> {
+): Promise<CodexOauthTokenRefreshOutcome> {
   const abortController = new AbortController();
   const timeout = setTimeout(() => {
     abortController.abort();
@@ -559,14 +754,16 @@ async function requestCodexOauthTokenRefresh(
       refresh_token_length: refreshToken.length
     });
 
+    // Same body as the official Codex client: no `scope` (CliRelay #1353).
+    // The `scope` config field is kept for compatibility and logging only.
     const response = await fetch(codexOauth.tokenEndpoint, {
       method: 'POST',
       headers: {
+        accept: 'application/json',
         'content-type': 'application/json'
       },
       body: JSON.stringify({
         client_id: codexOauth.clientId,
-        scope: codexOauth.scope,
         grant_type: codexOauthRefreshGrantType,
         refresh_token: refreshToken
       }),
@@ -577,13 +774,19 @@ async function requestCodexOauthTokenRefresh(
     const responsePayload = parseJsonIfPossible(responseText);
     if (!response.ok) {
       const details = extractCodexOauthErrorDetails(responsePayload, responseText);
+      const permanent = isPermanentCodexOauthRefreshFailure(response.status, responseText);
       logCodexOauthEvent(context, 'warn', 'Codex OAuth token refresh HTTP failure.', {
         section,
         status: response.status,
         details,
+        permanent,
         response_scope: readStringProperty(responsePayload, 'scope')
       });
-      return err(`${section} token refresh failed with status ${response.status}: ${details}`);
+      return {
+        ok: false,
+        error: `${section} token refresh failed with status ${response.status}: ${details}`,
+        permanent
+      };
     }
 
     const responseScope =
@@ -595,39 +798,44 @@ async function requestCodexOauthTokenRefresh(
       response_scope: responseScope
     });
 
-    return ok({
-      idToken:
-        readStringProperty(responsePayload, 'id_token') ||
-        readStringProperty(responsePayload, 'idToken'),
-      accessToken:
-        readStringProperty(responsePayload, 'access_token') ||
-        readStringProperty(responsePayload, 'accessToken'),
-      refreshToken:
-        readStringProperty(responsePayload, 'refresh_token') ||
-        readStringProperty(responsePayload, 'refreshToken'),
-      accountId:
-        readStringProperty(responsePayload, 'account_id') ||
-        readStringProperty(responsePayload, 'accountId'),
-      scope: responseScope
-    });
+    return {
+      ok: true,
+      value: {
+        idToken:
+          readStringProperty(responsePayload, 'id_token') ||
+          readStringProperty(responsePayload, 'idToken'),
+        accessToken:
+          readStringProperty(responsePayload, 'access_token') ||
+          readStringProperty(responsePayload, 'accessToken'),
+        refreshToken:
+          readStringProperty(responsePayload, 'refresh_token') ||
+          readStringProperty(responsePayload, 'refreshToken'),
+        accountId:
+          readStringProperty(responsePayload, 'account_id') ||
+          readStringProperty(responsePayload, 'accountId'),
+        scope: responseScope
+      }
+    };
   } catch (error) {
     if (isAbortError(error)) {
       logCodexOauthEvent(context, 'warn', 'Codex OAuth token refresh request timed out.', {
         section,
         timeout_ms: codexOauth.timeoutMs
       });
-      return err(`${section} token refresh timed out after ${codexOauth.timeoutMs}ms.`);
+      return { ok: false, error: `${section} token refresh timed out after ${codexOauth.timeoutMs}ms.`, permanent: false };
     }
 
     logCodexOauthEvent(context, 'warn', 'Codex OAuth token refresh request failed.', {
       section,
       error: error instanceof Error ? error.message : String(error)
     });
-    return err(
-      `${section} token refresh request failed: ${
+    return {
+      ok: false,
+      error: `${section} token refresh request failed: ${
         error instanceof Error ? error.message : String(error)
-      }`
-    );
+      }`,
+      permanent: false
+    };
   } finally {
     clearTimeout(timeout);
   }
@@ -648,6 +856,14 @@ function readCodexOauthState(
     refreshToken: normalizeTokenValue(stored.refreshToken),
     accountId: normalizeNonEmptyString(stored.accountId)
   };
+}
+
+function clearCodexOauthState(
+  section: string,
+  context: PluginValueResolveContext,
+  scope: CodexOauthStateScope
+): void {
+  codexOauthStateStore.delete(buildCodexOauthStateKey(section, context, scope));
 }
 
 function persistCodexOauthState(
