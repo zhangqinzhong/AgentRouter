@@ -1990,6 +1990,154 @@ test("profile service keeps managed global Claude settings when a global Claude 
   }
 });
 
+function globalCodexRestoreFixture(configFile, enabled = true) {
+  const profileId = "global-codex-restore";
+  const config = createDefaultAppConfig();
+  config.Providers = [{ api_base_url: "https://example.test/v1", api_key: "provider-key", models: ["model"], name: "Provider" }];
+  config.preferredProvider = "Provider";
+  config.APIKEY = "ar-global-codex-restore";
+  config.APIKEYS = [{
+    createdAt: "2026-01-01T00:00:00.000Z",
+    id: `profile:${profileId}`,
+    key: "ar-global-codex-restore",
+    name: "Profile: Global Codex Restore"
+  }];
+  config.profile.profiles = [{
+    agent: "codex",
+    cliMiddleware: false,
+    codexHome: "",
+    configFile,
+    configFormat: "legacy",
+    enabled,
+    env: {},
+    id: profileId,
+    model: "Provider/model",
+    name: "Global Codex Restore",
+    providerId: "claude-code-router",
+    providerName: "AgentRouter",
+    scope: "global",
+    showAllSessions: false,
+    surface: "cli"
+  }];
+  return config;
+}
+
+// Codex keeps writing config.toml while AgentRouter owns it: new root keys land
+// inside AgentRouter's root block and new tables after AgentRouter's last block.
+function simulateCodexEditsDuringTakeover(configFile) {
+  const managed = readFileSync(configFile, "utf8");
+  assert.match(managed, /# BEGIN AgentRouter managed profile/);
+  assert.match(managed, /\[model_providers\.claude-code-router\]/);
+  writeFileSync(configFile, `${managed
+    .replace("# END AgentRouter managed profile", 'model_reasoning_effort = "high"\n# END AgentRouter managed profile')
+    .trimEnd()}\n\n[mcp_servers.user-search]\ncommand = "search-mcp"\n\n[projects."/work/app"]\ntrust_level = "trusted"\n\n[notice]\nhide_full_access_warning = true\n`);
+}
+
+function assertCodexTakeoverEditsSurvived(configFile) {
+  const restored = readFileSync(configFile, "utf8");
+  assert.match(restored, /^model = "gpt-5\.5"\nmodel_provider = "openai-custom"\n/);
+  assert.match(restored, /model_reasoning_effort = "high"/);
+  assert.match(restored, /\[model_providers\.openai-custom\]\nname = "My OpenAI"/);
+  assert.match(restored, /\[mcp_servers\.docs\]\ncommand = "docs-mcp"/);
+  assert.match(restored, /\[mcp_servers\.user-search\]\ncommand = "search-mcp"/);
+  assert.match(restored, /\[projects\."\/work\/app"\]\ntrust_level = "trusted"/);
+  assert.match(restored, /\[notice\]\nhide_full_access_warning = true/);
+  assert.doesNotMatch(restored, /AgentRouter|claude-code-router|ar-global-codex-restore|model_catalog_json|ar-toolhub/);
+}
+
+test("disabling a global Codex profile reverts only AgentRouter keys and keeps edits made during the takeover", { skip: !process.env.AR_INTERNAL_HOME_DIR }, async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "ar-global-codex-restore-"));
+  const configFile = path.join(root, "codex", "config.toml");
+  const original = [
+    'model = "gpt-5.5"',
+    'model_provider = "openai-custom"',
+    "",
+    "[model_providers.openai-custom]",
+    'name = "My OpenAI"',
+    'base_url = "https://api.example.test/v1"',
+    "",
+    "[mcp_servers.docs]",
+    'command = "docs-mcp"',
+    ""
+  ].join("\n");
+  try {
+    mkdirSync(path.dirname(configFile), { recursive: true });
+    writeFileSync(configFile, original);
+
+    // Unchanged takeover: the restore is byte-for-byte the pre-takeover file.
+    assert.equal((await applyProfileFixture(globalCodexRestoreFixture(configFile))).clients.find((client) => client.client === "codex")?.ok, true);
+    await applyProfileFixture(globalCodexRestoreFixture(configFile, false));
+    assert.equal(readFileSync(configFile, "utf8"), original);
+
+    await applyProfileFixture(globalCodexRestoreFixture(configFile));
+    simulateCodexEditsDuringTakeover(configFile);
+    const disabled = await applyProfileFixture(globalCodexRestoreFixture(configFile, false));
+    const status = disabled.clients.find((client) => client.client === "codex" && client.path === configFile);
+    assert.equal(status?.ok, true);
+    assert.equal(status?.enabled, false);
+    assertCodexTakeoverEditsSurvived(configFile);
+    const backups = readdirSync(path.dirname(configFile)).filter((name) => name.startsWith("config.toml.ar-backup-"));
+    assert.ok(backups.some((name) => readFileSync(path.join(path.dirname(configFile), name), "utf8").includes('[projects."/work/app"]')),
+      "the managed file is still kept as a backup before it is restored");
+
+    // Restoring on exit uses the same owned-keys restore.
+    writeFileSync(configFile, original);
+    await applyProfileFixture(globalCodexRestoreFixture(configFile));
+    simulateCodexEditsDuringTakeover(configFile);
+    const statuses = restoreGlobalProfileConfigsOnExit(globalCodexRestoreFixture(configFile).profile.profiles, { manageMarker: false });
+    assert.equal(statuses.every((item) => item.ok), true);
+    assertCodexTakeoverEditsSurvived(configFile);
+
+    // The cleanup of inactive global configs does too.
+    writeFileSync(configFile, original);
+    await applyProfileFixture(globalCodexRestoreFixture(configFile));
+    simulateCodexEditsDuringTakeover(configFile);
+    const inactive = restoreInactiveGlobalProfileConfigs(globalCodexRestoreFixture(configFile, false).profile.profiles);
+    assert.equal(inactive.length, 1);
+    assert.equal(inactive[0].ok, true);
+    assertCodexTakeoverEditsSurvived(configFile);
+  } finally {
+    await applyProfileFixture(globalCodexRestoreFixture(configFile, false));
+    rmSync(root, { force: true, recursive: true });
+  }
+});
+
+test("disabling a global Codex profile keeps tables Codex added to a config.toml AgentRouter created", { skip: !process.env.AR_INTERNAL_HOME_DIR }, async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "ar-global-codex-created-"));
+  const configFile = path.join(root, "codex", "config.toml");
+  try {
+    await applyProfileFixture(globalCodexRestoreFixture(configFile));
+    assert.equal(existsSync(`${configFile}.ar-original-missing`), true);
+    await applyProfileFixture(globalCodexRestoreFixture(configFile, false));
+    assert.equal(existsSync(configFile), false, "a file that held only AgentRouter settings is removed");
+
+    await applyProfileFixture(globalCodexRestoreFixture(configFile));
+    writeFileSync(configFile, `${readFileSync(configFile, "utf8").trimEnd()}\n\n[projects."/work/app"]\ntrust_level = "trusted"\n`);
+    await applyProfileFixture(globalCodexRestoreFixture(configFile, false));
+    assert.equal(readFileSync(configFile, "utf8"), '[projects."/work/app"]\ntrust_level = "trusted"\n');
+  } finally {
+    await applyProfileFixture(globalCodexRestoreFixture(configFile, false));
+    rmSync(root, { force: true, recursive: true });
+  }
+});
+
+test("disabling a global Codex profile falls back to the whole snapshot when config.toml cannot be parsed", { skip: !process.env.AR_INTERNAL_HOME_DIR }, async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "ar-global-codex-unparsable-"));
+  const configFile = path.join(root, "codex", "config.toml");
+  const original = 'model = "gpt-5.5"\nmodel_provider = "openai"\n';
+  try {
+    mkdirSync(path.dirname(configFile), { recursive: true });
+    writeFileSync(configFile, original);
+    await applyProfileFixture(globalCodexRestoreFixture(configFile));
+    writeFileSync(configFile, `${readFileSync(configFile, "utf8")}\n[projects."/work/app"\ntrust_level =\n`);
+    await applyProfileFixture(globalCodexRestoreFixture(configFile, false));
+    assert.equal(readFileSync(configFile, "utf8"), original);
+  } finally {
+    await applyProfileFixture(globalCodexRestoreFixture(configFile, false));
+    rmSync(root, { force: true, recursive: true });
+  }
+});
+
 test("profile service restores global agent configs on exit", () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "ar-global-profile-exit-"));
   try {

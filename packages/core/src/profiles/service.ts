@@ -24,6 +24,7 @@ import {
 import { writeCodexCompatibleAppModelCatalog } from "@agentrouter/core/agents/codex/app-launch";
 import { codexCliMiddlewareRuntimeScript } from "@agentrouter/core/agents/codex/cli-middleware-runtime";
 import { codexModelCatalogJson } from "@agentrouter/core/agents/codex/model-catalog";
+import { isEmptyCodexConfig, restoreCodexOwnedConfig } from "@agentrouter/core/agents/codex/config-restore";
 import {
   isManagedKiloConfigContent,
   kiloProviderId,
@@ -75,6 +76,18 @@ const managedToolHubMcpEnd = "# END AgentRouter managed ToolHub MCP";
 const managedContextArchiveMcpStart = "# BEGIN AgentRouter managed Context Archive MCP";
 const managedContextArchiveMcpEnd = "# END AgentRouter managed Context Archive MCP";
 const managedConfiguredModelPrefix = "# AgentRouter configured model = ";
+const codexManagedMarkerLines = [
+  managedRootStart,
+  managedRootEnd,
+  managedProviderStart,
+  managedProviderEnd,
+  managedToolHubMcpStart,
+  managedToolHubMcpEnd,
+  managedContextArchiveMcpStart,
+  managedContextArchiveMcpEnd
+] as const;
+// Root keys a Codex takeover replaces; restoring the takeover puts back exactly these.
+const codexManagedRootKeys = ["model", "model_catalog_json", "model_provider", "show_all_sessions"] as const;
 const originalBackupSuffix = ".ar-original";
 const backupMarker = ".ar-backup-";
 const originalMissingSuffix = ".ar-original-missing";
@@ -644,7 +657,8 @@ function applyCodexProfile(config: AppConfig, profile: ProfileConfig, token: str
       profile,
       configFile,
       `${clientName} profile is disabled.`,
-      (content) => isManagedCodexConfigContent(content, sanitizeCodexProviderId(profile.providerId || "") || "claude-code-router")
+      (content) => isManagedCodexConfigContent(content, sanitizeCodexProviderId(profile.providerId || "") || "claude-code-router"),
+      codexConfigRestoreOptions([sanitizeCodexProviderId(profile.providerId || "") || "claude-code-router"])
     );
   }
 
@@ -1186,16 +1200,7 @@ function buildCodexConfigToml(
   }
 ): string {
   let content = normalizeCodexConfigPaths(source);
-  content = removeManagedMarkerLines(content, [
-    managedRootStart,
-    managedRootEnd,
-    managedProviderStart,
-    managedProviderEnd,
-    managedToolHubMcpStart,
-    managedToolHubMcpEnd,
-    managedContextArchiveMcpStart,
-    managedContextArchiveMcpEnd
-  ]);
+  content = removeManagedMarkerLines(content, [...codexManagedMarkerLines]);
   content = removeCodexProviderTable(content, values.providerId);
   content = removeCodexMcpServerTable(content, TOOL_HUB_MCP_SERVER_NAME, { includeChildTables: !values.toolHubMcp });
   content = removeCodexMcpServerTable(content, CONTEXT_ARCHIVE_MCP_SERVER_NAME, { includeChildTables: !values.contextArchiveMcp });
@@ -1211,10 +1216,7 @@ function buildCodexConfigToml(
   const modelAssignment = managedModelAssignment(rootSource, values.model);
   const showAllSessionsAssignment = rootTomlAssignment(rootSource, "show_all_sessions")
     ?? (values.showAllSessions ? "show_all_sessions = true" : undefined);
-  const cleanedRoot = removeManagedConfiguredModelLine(removeRootTomlKeys(
-    rootSource,
-    ["model", "model_catalog_json", "model_provider", "show_all_sessions"]
-  ));
+  const cleanedRoot = removeManagedConfiguredModelLine(removeRootTomlKeys(rootSource, [...codexManagedRootKeys]));
   const rootBlock = [
     managedRootStart,
     `model_provider = ${tomlString(values.providerId)}`,
@@ -3514,18 +3516,28 @@ type RestoreFileResult = {
   restored: boolean;
 };
 
+type RestoreContentOptions = {
+  // Rebuilds the restored file from the current file and the pre-takeover snapshot,
+  // so edits made while the takeover was active survive.
+  restoreContent?: (current: string, original: string) => string;
+  // How restoreContent sees "no file before the takeover", and whether anything
+  // non-AgentRouter remains afterwards. Defaults to an empty JSON object.
+  missingOriginal?: { content: string; isEmpty: (content: string) => boolean };
+};
+
 function restoreDisabledGlobalProfile(
   profile: ProfileConfig,
   file: string,
   disabledMessage: string,
-  isManagedContent: (content: string) => boolean
+  isManagedContent: (content: string) => boolean,
+  restoreOptions: RestoreContentOptions = {}
 ): ProfileClientApplyStatus {
   if (!isGlobalProfile(profile)) {
     return disabledStatus(profile.agent, file, disabledMessage);
   }
 
   const restoreResult = (profile.agent === "claude-code" ? restoreClaudeCodeHelperSettings(profile, file) : undefined)
-    ?? restoreGlobalConfigFile(file, { isManagedContent, mode: privateFileMode });
+    ?? restoreGlobalConfigFile(file, { ...restoreOptions, isManagedContent, mode: privateFileMode });
   return disabledRestoreStatus(profile.agent, file, disabledMessage, restoreResult, profile.name || profile.id || profile.agent);
 }
 
@@ -3613,7 +3625,8 @@ function disabledProfileStatus(profile: ProfileConfig): ProfileClientApplyStatus
     profile,
     resolveCodexConfigFile(profile),
     `${clientName} profile is disabled.`,
-    (content) => isManagedCodexConfigContent(content, providerId)
+    (content) => isManagedCodexConfigContent(content, providerId),
+    codexConfigRestoreOptions([providerId])
   );
 }
 
@@ -3644,7 +3657,8 @@ export function restoreInactiveGlobalProfileConfigs(profiles: ProfileConfig[]): 
     ])) {
       const restoreResult = restoreGlobalConfigFile(file, {
         isManagedContent: (content) => providerIds.some((providerId) => isManagedCodexConfigContent(content, providerId)),
-        mode: privateFileMode
+        mode: privateFileMode,
+        ...codexConfigRestoreOptions(providerIds)
       });
       if (restoreResult.changed || restoreResult.missingBackup) {
         statuses.push(inactiveGlobalCleanupStatus("codex", file, restoreResult));
@@ -3659,7 +3673,8 @@ export function restoreInactiveGlobalProfileConfigs(profiles: ProfileConfig[]): 
     ])) {
       const restoreResult = restoreGlobalConfigFile(file, {
         isManagedContent: (content) => providerIds.some((providerId) => isManagedCodexConfigContent(content, providerId)),
-        mode: privateFileMode
+        mode: privateFileMode,
+        ...codexConfigRestoreOptions(providerIds)
       });
       if (restoreResult.changed || restoreResult.missingBackup) {
         statuses.push(inactiveGlobalCleanupStatus("workbuddy", file, restoreResult));
@@ -3975,12 +3990,28 @@ function disabledRestoreStatus(
   };
 }
 
+// Codex config.toml is restored by removing only AgentRouter's keys and tables;
+// [projects.*], [mcp_servers.*] and other edits made during the takeover stay.
+function codexConfigRestoreOptions(providerIds: string[]): Required<RestoreContentOptions> {
+  return {
+    missingOriginal: { content: "", isEmpty: isEmptyCodexConfig },
+    restoreContent: (current, original) => restoreCodexOwnedConfig(current, original, {
+      markerLinePrefixes: [managedConfiguredModelPrefix],
+      markerLines: codexManagedMarkerLines,
+      mcpServerNames: [TOOL_HUB_MCP_SERVER_NAME, CONTEXT_ARCHIVE_MCP_SERVER_NAME],
+      profileIds: providerIds,
+      providerBlockStart: managedProviderStart,
+      providerIds,
+      rootKeys: codexManagedRootKeys
+    })
+  };
+}
+
 function restoreGlobalConfigFile(
   file: string,
-  options: {
+  options: RestoreContentOptions & {
     isManagedContent: (content: string) => boolean;
     mode?: number;
-    restoreContent?: (current: string, original: string) => string;
   }
 ): RestoreFileResult {
   const current = existsSync(file) ? readFileSync(file, "utf8") : undefined;
@@ -4007,8 +4038,12 @@ function restoreGlobalConfigFile(
   if (existsSync(originalMissingFilePath(file))) {
     if (currentManaged) {
       const backupFile = backupCurrentConfigFile(file, options.mode);
-      const remaining = current !== undefined && options.restoreContent ? options.restoreContent(current, "{}\n") : undefined;
-      if (remaining && Object.keys(parseJsonContent(remaining) ?? {}).length > 0) {
+      const missingOriginal = options.missingOriginal ?? {
+        content: "{}\n",
+        isEmpty: (content: string) => Object.keys(parseJsonContent(content) ?? {}).length === 0
+      };
+      const remaining = current !== undefined && options.restoreContent ? options.restoreContent(current, missingOriginal.content) : undefined;
+      if (remaining && !missingOriginal.isEmpty(remaining)) {
         writeFileSync(file, remaining, options.mode === undefined ? "utf8" : { encoding: "utf8", mode: options.mode });
         return { backupFile, changed: true, file, missingBackup: false, restored: true };
       }
