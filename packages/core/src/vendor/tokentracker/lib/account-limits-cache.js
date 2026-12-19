@@ -28,6 +28,13 @@ async function withAccountLimitsCache({ home, provider, identity, fetchLimits, n
   const isCurrentGeneration = () => generations.get(key) === generation;
   const before = await identity();
   const slot = await fetchLimits();
+  // A fetcher may report the account its result belongs to (Grok: the login
+  // actually used, which differs from the preferred one after a rejected
+  // Cursor session falls back to xAI). An explicit null fails closed.
+  const reported = slot && Object.prototype.hasOwnProperty.call(slot, "cache_identity")
+    ? (typeof slot.cache_identity === "string" && slot.cache_identity ? slot.cache_identity : null)
+    : undefined;
+  const servedIdentity = (current) => reported === undefined ? current : reported;
   if (!caches.has(provider)) caches.set(provider, createLimitsCache({
     file: `agentrouter-${provider}-limits-cache.json`, key: provider,
     fields, windowKeys: ["primary_window", "secondary_window", "tertiary_window", "quaternary_window"],
@@ -43,10 +50,11 @@ async function withAccountLimitsCache({ home, provider, identity, fetchLimits, n
       read: (options) => cache.read({ ...options, trackerDir }),
       write: (value, options) => cache.write(value, { ...options, trackerDir }),
     }, nowMs: now(), isCurrentGeneration,
-    resolveWriteIdentity: async () => before && before === await identity() ? before : null,
+    resolveWriteIdentity: async () => before && before === await identity() ? servedIdentity(before) : null,
     beforeRead: async () => {
       const current = await identity();
-      return before && before === current ? { identity: current, nowMs: now() } : null;
+      const served = before && before === current ? servedIdentity(current) : null;
+      return served ? { identity: served, nowMs: now() } : null;
     },
     passthrough: (value) => value.auth_error === true ||
       /(?:\b401\b|\b403\b|unauthorized|forbidden|not logged|expired|login|log in|sign in|authenticate|credential|invalid.*token)/i.test(value.error || ""),

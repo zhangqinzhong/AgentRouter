@@ -27,7 +27,7 @@ const {
   fetchCursorSandAccessStatus,
   fetchCursorSandUsageStatus,
 } = require("./cursor-config");
-const { fetchGrokLimits, loadGrokAuthEntry } = require("./grok-limits");
+const { fetchGrokLimits, resolveGrokCacheIdentity } = require("./grok-limits");
 const { withAccountLimitsCache } = require("./account-limits-cache");
 const { fetchZcodeLimits } = require("./zcode-limits");
 const { fetchOpencodeGoLimits } = require("./opencode-go-limits");
@@ -734,18 +734,18 @@ function normalizeCursorUsageSummary(body) {
 /**
  * Cursor's Sand "Grok Bot" RPC reports the shared Super weekly pool (same
  * reset and about the same percent as Grok billing's creditUsagePercent).
- * Once the Grok card lists a Grok Bot product share, that Sand bar would
- * show the whole pool a second time under Cursor. Hide it only in that
- * case. A real separate Sand quota (different reset, or a percent more than
- * a point away from the pool) stays. Accounts with no Grok Bot product row
- * keep the Sand bar.
+ * Once the Grok card lists a Grok Bot product share, or Grok Build 2.0 is
+ * signed in as the same Cursor account, that Sand bar would show the whole
+ * pool a second time under Cursor. Hide it only in that case. A real separate
+ * Sand quota (different reset, or a percent more than a point away from the
+ * pool) stays. Other accounts keep the Sand bar.
  */
-function cursorSandDuplicatesGrokPool(cursor, grok) {
+function cursorSandDuplicatesGrokPool(cursor, grok, { sameAccount = false } = {}) {
   const sand = cursor?.quaternary_window;
   const pool = grok?.primary_window;
   if (!sand || !pool || cursor?.error || grok?.error) return false;
   const products = Array.isArray(grok.products) ? grok.products : [];
-  if (!products.some((entry) => entry?.product === "GrokBot" && entry.window)) return false;
+  if (!sameAccount && !products.some((entry) => entry?.product === "GrokBot" && entry.window)) return false;
   const sandReset = Date.parse(sand.reset_at || "");
   const poolReset = Date.parse(pool.reset_at || "");
   // Same instant. Two seconds covers one side dropping milliseconds.
@@ -756,6 +756,15 @@ function cursorSandDuplicatesGrokPool(cursor, grok) {
   const poolPct = Number(pool.used_percent);
   if (!Number.isFinite(sandPct) || !Number.isFinite(poolPct)) return false;
   return Math.abs(sandPct - poolPct) <= 1;
+}
+
+// Cursor user id from a Cursor JWT `sub` ("auth0|user_…" or a provider-
+// prefixed subject), comparable with the Cursor CLI's own user id.
+function normalizeCursorSubject(subject) {
+  if (typeof subject !== "string") return null;
+  const native = subject.match(/\|(user_[A-Za-z0-9_]+)$/);
+  if (native) return native[1];
+  return /^(google-oauth2|github|oidc|auth0)\|[^|\s;]+$/.test(subject) ? subject : null;
 }
 
 function normalizeCursorSandUsageStatus(body, { eligible = true } = {}) {
@@ -4130,14 +4139,17 @@ async function fetchUsageLimitsUncached({
     identity: () => {
       try {
         if (key !== "grok") return extractCursorAuth({ home, env })?.userId || null;
-        const token = loadGrokAuthEntry({ home, env })?.entry?.key;
-        if (typeof token !== "string" || token.split(".").length !== 3) return null;
-        const claims = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString("utf8"));
-        return typeof claims.sub === "string" && claims.sub ? claims.sub : null;
+        // Grok Build 2.0 (cursor::session) or Grok 1.x (auth.x.ai), by the
+        // same entry preference as fetchGrokLimits.
+        return resolveGrokCacheIdentity({ home, env });
       } catch { return null; }
     },
   });
   const providerFetch = withFetchTimeout(fetchImpl, providerTimeoutMs);
+  // Account of the in-flight Grok poll. A provider timeout drops the fetcher's
+  // cache_identity, and rereading auth.json could pick a Cursor session the
+  // exchange already rejected.
+  let grokIdentity;
   const [claudeResult, codexResult, cursor, kimi, gemini, kiro, antigravity, copilot, grok, zcode, opencodeGoRaw, qoder, qoderCn, codingPlan, agentPlan, commandCodeRaw, devinRaw, claudeServiceStatus] = await Promise.all([
     selectProvider('claude', () => claudeToken && !freshClaudeCache && !claudeRetryAtMs
       ? withProviderTimeout(fetchClaudeUsageLimits(claudeToken, { fetchImpl: providerFetch, maxAttempts: 1 }), "Claude", providerTimeoutMs).then(
@@ -4182,8 +4194,14 @@ async function fetchUsageLimitsUncached({
     ).catch((reason) => ({ configured: true, error: reason?.message || "Unknown error" }))),
     selectProvider('copilot', () => withProviderTimeout(fetchCopilotLimits({ home, env, fetchImpl: providerFetch, platform, securityRunner }), "GitHub Copilot", providerTimeoutMs)
       .catch((reason) => ({ configured: true, error: reason?.message || "Unknown error" }))),
-    selectProvider('grok', () => cachedAccountPoll('grok', () => withProviderTimeout(fetchGrokLimits({ home, env, fetchImpl: providerFetch }), "Grok Build", providerTimeoutMs)
-      .catch((reason) => ({ configured: true, error: reason?.message || "Unknown error" })))),
+    selectProvider('grok', () => cachedAccountPoll('grok', () => withProviderTimeout(fetchGrokLimits({
+      home, env, fetchImpl: providerFetch, timeoutMs: providerTimeoutMs,
+      onIdentity: (identity) => { grokIdentity = identity; },
+    }), "Grok Build", providerTimeoutMs)
+      .catch((reason) => ({
+        configured: true, error: reason?.message || "Unknown error",
+        ...(grokIdentity !== undefined ? { cache_identity: grokIdentity } : {}),
+      })))),
     selectProvider('zcode', () => withProviderTimeout(fetchZcodeLimits({ home, env, fetchImpl: providerFetch }), "ZCode", providerTimeoutMs)
       .catch((reason) => ({ configured: true, error: reason?.message || "Unknown error" }))),
     // OpenCode Go: authoritative subscription windows come from the dashboard
@@ -4493,7 +4511,17 @@ async function fetchUsageLimitsUncached({
       : { configured: true, error: reason?.message || "Unknown error" };
   }
 
-  const cursorLimits = cursorSandDuplicatesGrokPool(cursor, grok)
+  // Grok Build 2.0 signed in as the same Cursor account reports the same Sand
+  // pool. Only read the Cursor identity when both cards have windows to compare.
+  let sameCursorAccount = false;
+  if (cursor?.quaternary_window && grok?.primary_window && !cursor?.error && !grok?.error && typeof grokIdentity === "string") {
+    let cursorId = null;
+    try { cursorId = extractCursorAuth({ home, env })?.userId || null; } catch { cursorId = null; }
+    const cursorDedupId = normalizeCursorSubject(cursorId) || cursorId;
+    const grokDedupId = normalizeCursorSubject(grokIdentity) || grokIdentity;
+    sameCursorAccount = Boolean(cursorDedupId && grokDedupId && cursorDedupId === grokDedupId);
+  }
+  const cursorLimits = cursorSandDuplicatesGrokPool(cursor, grok, { sameAccount: sameCursorAccount })
     ? { ...cursor, quaternary_window: null }
     : cursor;
 

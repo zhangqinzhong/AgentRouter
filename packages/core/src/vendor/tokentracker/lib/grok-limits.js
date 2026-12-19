@@ -3,7 +3,13 @@ const os = require("node:os");
 const path = require("node:path");
 
 const DEFAULT_BILLING_BASE_URL = "https://cli-chat-proxy.grok.com";
+// Grok Build 2.0 signs in through Cursor (upstream #1246).
+const DEFAULT_CURSOR_RPC_BASE_URL = "https://api2.cursor.sh";
+const CURSOR_DASHBOARD_SERVICE = "aiserver.v1.DashboardService";
+const CURSOR_CLIENT_TYPE = "cli";
+const CURSOR_UNLIMITED_HARD_LIMIT_DOLLARS = 2147483647;
 const DEFAULT_BILLING_TIMEOUT_MS = 15_000;
+const DEFAULT_OPTIONAL_LOOKUP_TIMEOUT_MS = 2_000;
 const DEFAULT_OIDC_ISSUER = "https://auth.x.ai";
 const DEFAULT_TOKEN_ENDPOINT = "https://auth.x.ai/oauth2/token";
 // Refresh slightly before wall-clock expiry so Limits doesn't race a just-expired JWT.
@@ -52,7 +58,7 @@ async function runBeforeBillingDeadline(operation, deadlineMs) {
 
 async function fetchGrokBillingAttempt(fetchImpl, url, headers, deadlineMs) {
   return runBeforeBillingDeadline(async (signal) => {
-    const response = await fetchImpl(url, { method: "GET", headers, signal });
+    const response = await fetchImpl(url, { method: "GET", headers, redirect: "error", signal });
     if (!response.ok) {
       try {
         await response.body?.cancel?.();
@@ -87,6 +93,14 @@ function resolveGrokBillingBaseUrl(env = process.env) {
   return DEFAULT_BILLING_BASE_URL;
 }
 
+function resolveGrokCursorRpcBaseUrl(env = process.env) {
+  // A generic Cursor proxy setting must not redirect Grok's session bearer.
+  const explicit = env?.TOKENTRACKER_GROK_CURSOR_API_BASE_URL;
+  return typeof explicit === "string" && explicit.trim()
+    ? explicit.trim().replace(/\/$/, "")
+    : DEFAULT_CURSOR_RPC_BASE_URL;
+}
+
 function grokValNumber(value) {
   if (value == null) return null;
   if (typeof value === "object" && "val" in value) {
@@ -100,6 +114,27 @@ function grokIsoReset(value) {
   if (typeof value !== "string" || !value.trim()) return null;
   const ts = Date.parse(value.trim());
   return Number.isFinite(ts) && ts > 0 ? new Date(ts).toISOString() : null;
+}
+
+function grokEpochMsToIso(value) {
+  if (value === null || value === undefined || value === "") return null;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || value <= 0) return null;
+    const date = new Date(value);
+    return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (/^\d+$/.test(trimmed)) {
+      const n = Number(trimmed);
+      if (!Number.isFinite(n) || n <= 0) return null;
+      const date = new Date(n);
+      return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+    }
+    return grokIsoReset(trimmed);
+  }
+  return null;
 }
 
 function clampPercent(value) {
@@ -183,32 +218,91 @@ function isGrokInstalled({ home, env } = {}) {
   return fs.existsSync(path.join(grokHome, "sessions"));
 }
 
-function loadGrokAuthEntry({ home, env } = {}) {
+function isCursorIssuer(issuer) {
+  if (typeof issuer !== "string" || !issuer.trim()) return false;
+  try {
+    const host = new URL(issuer.trim()).hostname.toLowerCase();
+    return (
+      host === "cursor.com" ||
+      host.endsWith(".cursor.com") ||
+      host === "cursor.sh" ||
+      host.endsWith(".cursor.sh")
+    );
+  } catch (_error) {
+    return false;
+  }
+}
+
+// Grok Build 2.0 keeps a Cursor session under `cursor::session`. No cursor::*
+// scope is an xAI OIDC session: never send one to an OIDC token endpoint.
+function classifyGrokAuthScope(scopeKey, entry) {
+  if (scopeKey === "cursor::session") return "cursor_session";
+  // API keys and other auxiliary cursor::* scopes are not sessions.
+  if (typeof scopeKey === "string" && scopeKey.startsWith("cursor::")) return "ignored";
+  if (isCursorIssuer(entry?.oidc_issuer)) return "cursor_session";
+  return "xai_oidc";
+}
+
+const NO_GROK_AUTH_CANDIDATES = Object.freeze({
+  cursorSession: null,
+  cursorSessionNeedsReauth: null,
+  xaiOidc: null,
+});
+
+function loadGrokAuthCandidates({ home, env } = {}) {
   const authPath = path.join(resolveGrokHome({ home, env }), "auth.json");
-  if (!fs.existsSync(authPath)) return null;
-  let fallback = null;
+  if (!fs.existsSync(authPath)) return NO_GROK_AUTH_CANDIDATES;
+  let cursorSession = null;
+  let cursorSessionNeedsReauth = null;
+  let xaiKeyed = null;
+  let xaiRefreshOnly = null;
   try {
     const parsed = JSON.parse(fs.readFileSync(authPath, "utf8"));
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return NO_GROK_AUTH_CANDIDATES;
     for (const [scopeKey, value] of Object.entries(parsed)) {
       if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+      const kind = classifyGrokAuthScope(scopeKey, value);
+      if (kind === "ignored") continue;
       const key = typeof value.key === "string" ? value.key.trim() : "";
       const refreshToken =
         typeof value.refresh_token === "string" ? value.refresh_token.trim() : "";
+      const loaded = { kind, entry: value, authPath, scopeKey, authFile: parsed };
+      if (kind === "cursor_session") {
+        // A Cursor session is never refreshed here; without a key it needs
+        // `grok login`.
+        if (key && !cursorSession) cursorSession = loaded;
+        else if (!key && refreshToken && !cursorSessionNeedsReauth) cursorSessionNeedsReauth = loaded;
+        continue;
+      }
       // Entries with an access token win outright. A refresh-token-only entry
       // is only usable when a client id is resolvable, and must not shadow a
       // later keyed entry — keep it as a fallback instead.
-      if (key) {
-        return { entry: value, authPath, scopeKey, authFile: parsed };
-      }
-      if (refreshToken && !fallback && resolveGrokOidcClientId(value, scopeKey)) {
-        fallback = { entry: value, authPath, scopeKey, authFile: parsed };
+      if (key && !xaiKeyed) {
+        xaiKeyed = loaded;
+      } else if (refreshToken && !xaiRefreshOnly && resolveGrokOidcClientId(value, scopeKey)) {
+        xaiRefreshOnly = loaded;
       }
     }
   } catch (_error) {
-    return null;
+    return NO_GROK_AUTH_CANDIDATES;
   }
-  return fallback;
+  return { cursorSession, cursorSessionNeedsReauth, xaiOidc: xaiKeyed || xaiRefreshOnly };
+}
+
+// The Cursor session wins unless it has expired and a Grok 1.x xAI login is
+// also present.
+function preferGrokCursorSession({ cursorSession, xaiOidc }, nowMs = Date.now()) {
+  return Boolean(cursorSession) &&
+    (!xaiOidc || !isGrokAccessTokenExpired(cursorSession.entry.expires_at, nowMs));
+}
+
+function loadGrokAuthEntry({ home, env, nowMs = Date.now(), kind = null } = {}) {
+  const candidates = loadGrokAuthCandidates({ home, env });
+  const { cursorSession, cursorSessionNeedsReauth, xaiOidc } = candidates;
+  if (kind === "cursor_session") return cursorSession || cursorSessionNeedsReauth || null;
+  if (kind === "xai_oidc") return xaiOidc || null;
+  if (cursorSession) return preferGrokCursorSession(candidates, nowMs) ? cursorSession : xaiOidc;
+  return xaiOidc || cursorSessionNeedsReauth || null;
 }
 
 function readGrokAccessToken({ home, env } = {}) {
@@ -226,6 +320,13 @@ function isGrokAccessTokenExpired(expiresAt, nowMs = Date.now(), skewMs = ACCESS
 }
 
 function resolveGrokOidcClientId(entry, scopeKey) {
+  // A Cursor session's scope suffix ("session") is not an OIDC client id.
+  if (
+    (typeof scopeKey === "string" && scopeKey.startsWith("cursor::")) ||
+    isCursorIssuer(entry?.oidc_issuer)
+  ) {
+    return null;
+  }
   if (entry && typeof entry.oidc_client_id === "string" && entry.oidc_client_id.trim()) {
     return entry.oidc_client_id.trim();
   }
@@ -261,6 +362,38 @@ function grokEntryRefreshToken(entry) {
 
 function grokEntryAccessToken(entry) {
   return entry && typeof entry.key === "string" ? entry.key.trim() : "";
+}
+
+// Non-secret account id for cache partitioning: the `sub` claim inside the
+// access token, read with an unverified decode (only "who is this token for",
+// never trusted for auth). Opaque tokens return null.
+function grokTokenSubject(token) {
+  if (typeof token !== "string" || !token.trim()) return null;
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 3) return null;
+    const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+    const subject = payload?.sub;
+    return typeof subject === "string" && subject.trim() ? subject.trim() : null;
+  } catch (_error) {
+    return null;
+  }
+}
+
+// Account the next quota poll will be served for, by the same auth entry
+// preference as fetchGrokLimits.
+function resolveGrokCacheIdentity({ home, env, nowMs = Date.now() } = {}) {
+  try {
+    return grokTokenSubject(grokEntryAccessToken(loadGrokAuthEntry({ home, env, nowMs })?.entry));
+  } catch (_error) {
+    return null;
+  }
+}
+
+// Errors that tell the user to log in again. They must surface instead of
+// being masked by the stale quota cache.
+function isGrokAuthErrorCode(error) {
+  return error?.code === "GROK_AUTH_REQUIRED" || error?.code === "GROK_REAUTH_REQUIRED";
 }
 
 /**
@@ -309,6 +442,7 @@ async function refreshGrokTokens({
         Accept: "application/json",
       },
       body: body.toString(),
+      redirect: "error",
       signal: controller.signal,
     });
 
@@ -336,7 +470,19 @@ async function refreshGrokTokens({
       throw err;
     }
 
-    const payload = await res.json();
+    let payload;
+    try {
+      payload = await res.json();
+    } catch (parseError) {
+      if (controller.signal.aborted && controller.signal.reason === timeoutError) {
+        throw timeoutError;
+      }
+      const err = new Error("Grok token refresh returned an invalid response (expected JSON)", {
+        cause: parseError,
+      });
+      err.code = "REFRESH_INVALID_RESPONSE";
+      throw err;
+    }
     const accessToken =
       typeof payload?.access_token === "string" ? payload.access_token.trim() : "";
     if (!accessToken) {
@@ -423,8 +569,11 @@ async function resolveGrokAccessToken({
   fetchImpl = fetch,
   forceRefresh = false,
   nowMs = Date.now(),
+  kind = null,
+  onIdentity,
+  timeoutMs,
 } = {}) {
-  const loaded = loadGrokAuthEntry({ home, env });
+  const loaded = loadGrokAuthEntry({ home, env, nowMs, kind });
   if (!loaded) {
     return {
       accessToken: null,
@@ -435,6 +584,20 @@ async function resolveGrokAccessToken({
   }
 
   const accessToken = grokEntryAccessToken(loaded.entry);
+  onIdentity?.(grokTokenSubject(accessToken));
+  if (loaded.kind === "cursor_session") {
+    // Cursor sessions are never refreshed or written back here.
+    return {
+      accessToken: accessToken || null,
+      configured: true,
+      canRefresh: false,
+      refreshed: false,
+      kind: loaded.kind,
+      loaded,
+      ...(accessToken ? {} : { error: grokReauthError() }),
+    };
+  }
+
   const refreshToken = grokEntryRefreshToken(loaded.entry);
   const expired = isGrokAccessTokenExpired(loaded.entry.expires_at, nowMs);
   const canRefresh = Boolean(refreshToken && resolveGrokOidcClientId(loaded.entry, loaded.scopeKey));
@@ -446,6 +609,7 @@ async function resolveGrokAccessToken({
       configured: true,
       canRefresh,
       refreshed: false,
+      kind: loaded.kind,
       loaded,
     };
   }
@@ -458,6 +622,7 @@ async function resolveGrokAccessToken({
         configured: true,
         canRefresh: false,
         refreshed: false,
+        kind: loaded.kind,
         loaded,
       };
     }
@@ -466,6 +631,7 @@ async function resolveGrokAccessToken({
       configured: true,
       canRefresh: false,
       refreshed: false,
+      kind: loaded.kind,
       loaded,
       error: grokAuthError(),
     };
@@ -477,7 +643,9 @@ async function resolveGrokAccessToken({
     clientId,
     tokenEndpoint: resolveGrokTokenEndpoint(loaded.entry, env),
     fetchImpl,
+    timeoutMs,
   });
+  onIdentity?.(grokTokenSubject(tokens.access_token));
   const persisted = await persistGrokRefreshedAuth(
     loaded.authPath,
     loaded.authFile,
@@ -491,7 +659,8 @@ async function resolveGrokAccessToken({
     configured: true,
     canRefresh: true,
     refreshed: true,
-    loaded: persisted,
+    kind: loaded.kind,
+    loaded: { ...persisted, kind: loaded.kind },
   };
 }
 
@@ -707,35 +876,376 @@ async function fetchGrokBilling(
   return legacyResult.body;
 }
 
-async function fetchGrokLimits({ home, env, fetchImpl = fetch, timeoutMs, nowMs } = {}) {
-  if (!isGrokInstalled({ home, env })) {
-    return { configured: false };
+function grokTimeoutFromSignal(signal) {
+  return signal?.reason?.code === "GROK_BILLING_TIMEOUT" ? signal.reason : grokBillingTimeoutError();
+}
+
+/**
+ * Exchange a Grok Build 2.0 Cursor session token for a short-lived xAI access
+ * token through Cursor's read-only bridge endpoint. The minted token stays in
+ * memory (never written to auth.json) and reads the per-product breakdown
+ * from cli-chat-proxy.grok.com. A non-token outcome returns { ok: false }.
+ */
+async function exchangeGrokCursorTokenForXai(
+  cursorAccessToken,
+  { fetchImpl = fetch, baseUrl, env, timeoutMs = DEFAULT_BILLING_TIMEOUT_MS } = {},
+) {
+  const token = typeof cursorAccessToken === "string" ? cursorAccessToken.trim() : "";
+  if (!token) return { ok: false };
+
+  const root = (baseUrl || resolveGrokCursorRpcBaseUrl(env)).replace(/\/$/, "");
+  const url = `${root}/auth/grok-build-xai-token`;
+  const normalizedTimeoutMs =
+    Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_BILLING_TIMEOUT_MS;
+  const deadlineMs = Date.now() + normalizedTimeoutMs;
+
+  try {
+    return await runBeforeBillingDeadline(async (signal) => {
+      let response;
+      try {
+        response = await fetchImpl(url, {
+          method: "GET",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: "application/json",
+            "x-cursor-client-type": CURSOR_CLIENT_TYPE,
+          },
+          redirect: "error",
+          signal,
+        });
+      } catch (_fetchError) {
+        if (signal.aborted) throw grokTimeoutFromSignal(signal);
+        return { ok: false };
+      }
+
+      if (!response || !response.ok) {
+        try {
+          await response?.body?.cancel?.();
+        } catch (_error) {
+          // The status remains authoritative even if discarding the body fails.
+        }
+        if (response?.status === 401 || response?.status === 403) throw grokReauthError();
+        return { ok: false };
+      }
+
+      if (response.status != null && response.status !== 200) {
+        try {
+          await response.body?.cancel?.();
+        } catch (_error) {
+          // Ignore cancel failure on an unexpected 2xx status.
+        }
+        return { ok: false };
+      }
+
+      let body;
+      try {
+        body = await response.json();
+      } catch (_parseError) {
+        if (signal.aborted) throw grokTimeoutFromSignal(signal);
+        return { ok: false };
+      }
+      if (!body || typeof body !== "object" || Array.isArray(body)) return { ok: false };
+
+      const errorCode =
+        typeof body.code === "string"
+          ? body.code.trim().toLowerCase()
+          : typeof body.error?.code === "string"
+            ? body.error.code.trim().toLowerCase()
+            : "";
+      if (errorCode === "unauthenticated" || errorCode === "permission_denied") {
+        throw grokReauthError();
+      }
+
+      if (body.outcome === "token" && typeof body.accessToken === "string" && body.accessToken.trim()) {
+        const rawExpires =
+          typeof body.expiresInSeconds === "number" ||
+          (typeof body.expiresInSeconds === "string" && body.expiresInSeconds.trim() !== "")
+            ? Number(body.expiresInSeconds)
+            : NaN;
+        return {
+          ok: true,
+          accessToken: body.accessToken.trim(),
+          expiresInSeconds: Number.isFinite(rawExpires) && rawExpires > 0 ? rawExpires : null,
+        };
+      }
+      return { ok: false };
+    }, deadlineMs);
+  } catch (error) {
+    if (error?.code === "GROK_BILLING_TIMEOUT" || isGrokAuthErrorCode(error)) throw error;
+    return { ok: false };
   }
+}
+
+async function fetchGrokCursorDashboardRpc(fetchImpl, baseUrl, method, accessToken, signal) {
+  const url = `${baseUrl}/${CURSOR_DASHBOARD_SERVICE}/${method}`;
+  const response = await fetchImpl(url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+      "Connect-Protocol-Version": "1",
+      "x-cursor-client-type": CURSOR_CLIENT_TYPE,
+    },
+    body: "{}",
+    redirect: "error",
+    signal,
+  });
+  if (!response.ok) {
+    try {
+      await response.body?.cancel?.();
+    } catch (_error) {
+      // The status remains authoritative even if discarding the body fails.
+    }
+    if (response.status === 401 || response.status === 403) throw grokReauthError();
+    return { ok: false, status: response.status };
+  }
+  let body;
+  try {
+    body = await response.json();
+  } catch (parseError) {
+    if (signal?.aborted) throw signal.reason || grokBillingTimeoutError();
+    throw new Error(`Grok ${method} returned an invalid response (expected JSON)`, { cause: parseError });
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new Error(`Grok ${method} returned an unexpected payload`);
+  }
+  // ConnectRPC error envelope. Only a bounded, whitespace-folded message is
+  // surfaced.
+  if (typeof body.code === "string" && typeof body.message === "string") {
+    if (body.code === "unauthenticated" || body.code === "permission_denied") throw grokReauthError();
+    const detail = body.message.replace(/\s+/g, " ").trim().slice(0, 160);
+    throw new Error(detail ? `Grok ${method} failed: ${detail}` : `Grok ${method} failed`);
+  }
+  return { ok: true, body };
+}
+
+// Keep the quota even when an optional lookup hangs. Leave enough time to
+// return it before the provider-wide timeout races the lookup.
+function optionalLookupBudget(deadlineMs) {
+  if (deadlineMs === null) return DEFAULT_OPTIONAL_LOOKUP_TIMEOUT_MS;
+  return Math.max(0, Math.min(Math.floor((deadlineMs - Date.now()) / 2), DEFAULT_OPTIONAL_LOOKUP_TIMEOUT_MS));
+}
+
+/**
+ * Grok Build 2.0 account usage through Cursor's DashboardService RPCs (what
+ * Grok Build 2.0's own account-usage reader calls). GetCurrentPeriodUsage is
+ * required; GetPlanInfo and GetHardLimit are optional and bounded.
+ */
+async function fetchGrokCursorBilling(
+  accessToken,
+  { fetchImpl = fetch, baseUrl, env, timeoutMs = DEFAULT_BILLING_TIMEOUT_MS } = {},
+) {
+  const root = (baseUrl || resolveGrokCursorRpcBaseUrl(env)).replace(/\/$/, "");
+  const normalizedTimeoutMs =
+    Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_BILLING_TIMEOUT_MS;
+  const deadlineMs = Date.now() + normalizedTimeoutMs;
+
+  const siblingsController = new AbortController();
+  let planInfoRes = { ok: false, status: null };
+  let hardLimitRes = { ok: false, status: null };
+  let planInfoTrack;
+  let hardLimitTrack;
+  let currentUsageRes;
+  try {
+    currentUsageRes = await runBeforeBillingDeadline(async (signal) => {
+      const siblingSignal =
+        typeof AbortSignal.any === "function"
+          ? AbortSignal.any([signal, siblingsController.signal])
+          : siblingsController.signal;
+      planInfoTrack = fetchGrokCursorDashboardRpc(fetchImpl, root, "GetPlanInfo", accessToken, siblingSignal)
+        .then((res) => { planInfoRes = res; })
+        .catch(() => {});
+      hardLimitTrack = fetchGrokCursorDashboardRpc(fetchImpl, root, "GetHardLimit", accessToken, siblingSignal)
+        .then((res) => { hardLimitRes = res; })
+        .catch(() => {});
+      return fetchGrokCursorDashboardRpc(fetchImpl, root, "GetCurrentPeriodUsage", accessToken, signal);
+    }, deadlineMs);
+  } catch (error) {
+    siblingsController.abort(error);
+    throw error;
+  }
+
+  if (!currentUsageRes.ok) {
+    siblingsController.abort();
+    throw new Error(`Grok billing API returned ${currentUsageRes.status}`);
+  }
+
+  const remainingMs = optionalLookupBudget(deadlineMs);
+  let siblingTimer;
+  try {
+    await Promise.race([
+      Promise.all([planInfoTrack, hardLimitTrack]),
+      new Promise((resolve) => {
+        siblingTimer = setTimeout(() => {
+          siblingsController.abort();
+          resolve();
+        }, remainingMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(siblingTimer);
+  }
+
+  return {
+    currentUsage: currentUsageRes.body,
+    planInfo: planInfoRes.ok ? planInfoRes.body : null,
+    hardLimit: hardLimitRes.ok ? hardLimitRes.body : null,
+  };
+}
+
+/**
+ * Normalize Grok Build 2.0's Cursor DashboardService usage into the same shape
+ * as normalizeGrokBillingResponse, so the card and quota cache read both
+ * backends identically. This backend has no per-product breakdown.
+ */
+function normalizeGrokCursorUsageResponse({ currentUsage, planInfo = null, hardLimit = null } = {}) {
+  if (!currentUsage || typeof currentUsage !== "object") {
+    throw new Error("Could not parse Grok billing: missing usage payload");
+  }
+
+  const plan = planInfo?.planInfo && typeof planInfo.planInfo === "object" ? planInfo.planInfo : null;
+  const planUsage =
+    currentUsage.planUsage && typeof currentUsage.planUsage === "object" ? currentUsage.planUsage : null;
+
+  const periodStart = grokEpochMsToIso(currentUsage.billingCycleStart);
+  const cycleEnd = grokEpochMsToIso(currentUsage.billingCycleEnd);
+  const planWeeklyReset = grokEpochMsToIso(plan?.includedUsageResetsAt);
+  const planCycleEnd = grokEpochMsToIso(plan?.billingCycleEnd);
+
+  let periodType = normalizeGrokPeriodType(plan?.includedUsagePeriod);
+  const resetAt = periodType === "weekly" ? planWeeklyReset || cycleEnd : cycleEnd || planCycleEnd;
+  if (!periodType) periodType = inferGrokPeriodTypeFromDates(periodStart, resetAt);
+
+  let usedPercent = null;
+  if (planUsage) {
+    usedPercent = clampPercent(planUsage.totalPercentUsed);
+    if (usedPercent === null) {
+      const limit = Number(planUsage.limit);
+      const includedSpend =
+        planUsage.includedSpend === undefined || planUsage.includedSpend === null
+          ? 0
+          : Number(planUsage.includedSpend);
+      if (Number.isFinite(limit) && limit > 0 && Number.isFinite(includedSpend) && includedSpend >= 0) {
+        usedPercent = clampPercent((includedSpend / limit) * 100);
+      }
+    }
+    // Proto3 JSON may omit zero-valued usage fields on a fresh period.
+    if (
+      usedPercent === null &&
+      currentUsage.enabled === true &&
+      (periodStart || resetAt) &&
+      planUsage.totalPercentUsed === undefined &&
+      planUsage.limit === undefined &&
+      planUsage.includedSpend === undefined &&
+      planUsage.autoPercentUsed === undefined &&
+      planUsage.apiPercentUsed === undefined
+    ) {
+      usedPercent = 0;
+    }
+  }
+
+  const primaryWindow = buildWindow({ usedPercent, resetAt });
+
+  const spend =
+    currentUsage.spendLimitUsage && typeof currentUsage.spendLimitUsage === "object"
+      ? currentUsage.spendLimitUsage
+      : null;
+  const rawOnDemandUsed =
+    spend?.individualUsed === undefined || spend?.individualUsed === null ? null : Number(spend.individualUsed);
+  const onDemandUsed = Number.isFinite(rawOnDemandUsed) ? rawOnDemandUsed : null;
+
+  let onDemandCap = null;
+  const individualLimit = Number(spend?.individualLimit);
+  if (Number.isFinite(individualLimit) && individualLimit > 0) {
+    onDemandCap = individualLimit;
+  } else if (spend?.limitType !== "team" && hardLimit && typeof hardLimit === "object" && !hardLimit.noUsageBasedAllowed) {
+    const hlDollars = Number(hardLimit.hardLimit);
+    if (Number.isFinite(hlDollars) && hlDollars > 0 && hlDollars < CURSOR_UNLIMITED_HARD_LIMIT_DOLLARS) {
+      onDemandCap = hlDollars * 100;
+    }
+  }
+
+  let secondaryWindow = null;
+  if (Number.isFinite(onDemandCap) && onDemandCap > 0) {
+    secondaryWindow = buildWindow({
+      usedPercent: ((onDemandUsed ?? 0) / onDemandCap) * 100,
+      resetAt: planCycleEnd || resetAt,
+    });
+  }
+
+  if (!primaryWindow && !secondaryWindow) {
+    throw new Error("Could not parse Grok billing: no quota windows in response");
+  }
+
+  return {
+    period_type: periodType,
+    monthly_credits_limit: null,
+    monthly_credits_used: null,
+    credit_usage_percent: usedPercent == null ? null : clampPercent(usedPercent),
+    on_demand_cap: onDemandCap,
+    on_demand_used: onDemandUsed,
+    billing_period_start: periodStart,
+    primary_window: primaryWindow,
+    secondary_window: secondaryWindow,
+    products: [],
+  };
+}
+
+// Grok 1.x: an auth.x.ai OIDC login against cli-chat-proxy billing. Only this
+// path refreshes and persists tokens.
+async function fetchGrokXaiLimits({ home, env, fetchImpl = fetch, timeoutMs, deadlineMs, nowMs, onIdentity } = {}) {
+  const effectiveNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+  let cacheIdentity = null;
+  const trackIdentity = (identity) => {
+    cacheIdentity = identity;
+    onIdentity?.(identity);
+  };
+  const effectiveDeadlineMs = Number.isFinite(deadlineMs)
+    ? deadlineMs
+    : Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? Date.now() + timeoutMs
+      : null;
+  const remainingBudgetMs = () => {
+    if (effectiveDeadlineMs === null) return undefined;
+    const remaining = Math.ceil(effectiveDeadlineMs - Date.now());
+    if (remaining <= 0) throw grokBillingTimeoutError();
+    return remaining;
+  };
+  const failure = (error) => ({
+    configured: true,
+    error: error?.message || "Unknown error",
+    // A rejected login is actionable and must not be hidden behind the stale
+    // quota cache. Internal markers, stripped before the payload is served.
+    ...(isGrokAuthErrorCode(error) ? { auth_error: true } : {}),
+    cache_identity: cacheIdentity,
+  });
 
   let resolved;
   try {
-    resolved = await resolveGrokAccessToken({ home, env, fetchImpl, nowMs });
+    resolved = await resolveGrokAccessToken({
+      home,
+      env,
+      fetchImpl,
+      nowMs: effectiveNowMs,
+      kind: "xai_oidc",
+      onIdentity: trackIdentity,
+      timeoutMs: remainingBudgetMs(),
+    });
   } catch (error) {
-    return {
-      configured: true,
-      error: error?.message || "Unknown error",
-    };
+    return failure(error);
   }
 
   if (!resolved.configured) {
     return { configured: false };
   }
   if (!resolved.accessToken) {
-    return {
-      configured: true,
-      error: resolved.error?.message || grokAuthError().message,
-    };
+    return failure(resolved.error || grokAuthError());
   }
 
   try {
     let body;
     try {
-      body = await fetchGrokBilling(resolved.accessToken, { fetchImpl, env, timeoutMs });
+      body = await fetchGrokBilling(resolved.accessToken, { fetchImpl, env, timeoutMs: remainingBudgetMs() });
     } catch (error) {
       // Access token rejected — refresh once when a refresh_token is available.
       if (
@@ -748,12 +1258,15 @@ async function fetchGrokLimits({ home, env, fetchImpl = fetch, timeoutMs, nowMs 
           env,
           fetchImpl,
           forceRefresh: true,
-          nowMs,
+          nowMs: effectiveNowMs,
+          kind: "xai_oidc",
+          onIdentity: trackIdentity,
+          timeoutMs: remainingBudgetMs(),
         });
         if (!retry.accessToken) {
           throw retry.error || grokReauthError();
         }
-        body = await fetchGrokBilling(retry.accessToken, { fetchImpl, env, timeoutMs });
+        body = await fetchGrokBilling(retry.accessToken, { fetchImpl, env, timeoutMs: remainingBudgetMs() });
       } else {
         throw error;
       }
@@ -762,11 +1275,113 @@ async function fetchGrokLimits({ home, env, fetchImpl = fetch, timeoutMs, nowMs 
       configured: true,
       error: null,
       ...normalizeGrokBillingResponse(body),
+      // Internal cache-partition key (stripped before the payload is served).
+      // An opaque token yields null, so the quota cache refuses the write.
+      cache_identity: cacheIdentity,
     };
   } catch (error) {
+    return failure(error);
+  }
+}
+
+/**
+ * Grok Build quota. A Grok Build 2.0 `cursor::session` login is exchanged in
+ * memory for an xAI token (full product breakdown from cli-chat-proxy), with
+ * Cursor DashboardService as the fallback; it is never refreshed or written
+ * back. Grok 1.x auth.x.ai logins keep the OIDC billing path. All stages share
+ * one deadline. `onIdentity` reports the account in flight, so a provider
+ * timeout can still be attributed to the right quota cache entry.
+ */
+async function fetchGrokLimits({ home, env, fetchImpl = fetch, timeoutMs, nowMs, onIdentity } = {}) {
+  if (!isGrokInstalled({ home, env })) {
+    return { configured: false };
+  }
+
+  const effectiveNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const candidates = loadGrokAuthCandidates({ home, env });
+  const { cursorSession, cursorSessionNeedsReauth, xaiOidc } = candidates;
+
+  if (!cursorSession && !xaiOidc) {
+    if (cursorSessionNeedsReauth) {
+      return { configured: true, error: grokReauthError().message, auth_error: true };
+    }
+    return { configured: false };
+  }
+
+  if (!preferGrokCursorSession(candidates, effectiveNowMs)) {
+    return fetchGrokXaiLimits({ home, env, fetchImpl, timeoutMs, onIdentity, nowMs: effectiveNowMs });
+  }
+
+  const cursorAccessToken = grokEntryAccessToken(cursorSession.entry);
+  const cacheIdentity = grokTokenSubject(cursorAccessToken);
+  onIdentity?.(cacheIdentity);
+  const normalizedTimeoutMs =
+    Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_BILLING_TIMEOUT_MS;
+  const deadlineMs = Date.now() + normalizedTimeoutMs;
+  const remainingMs = () => deadlineMs - Date.now();
+
+  try {
+    const exchangeBudgetMs = remainingMs();
+    if (exchangeBudgetMs <= 0) throw grokBillingTimeoutError();
+    const exchange = await exchangeGrokCursorTokenForXai(cursorAccessToken, {
+      fetchImpl,
+      env,
+      timeoutMs: exchangeBudgetMs,
+    });
+
+    if (exchange.ok && exchange.accessToken) {
+      const billingBudgetMs = remainingMs();
+      if (billingBudgetMs <= 0) throw grokBillingTimeoutError();
+      try {
+        const body = await fetchGrokBilling(exchange.accessToken, { fetchImpl, env, timeoutMs: billingBudgetMs });
+        return {
+          configured: true,
+          error: null,
+          ...normalizeGrokBillingResponse(body),
+          cache_identity: cacheIdentity,
+        };
+      } catch (xaiError) {
+        if (xaiError?.code === "GROK_BILLING_TIMEOUT") throw xaiError;
+        // Any other cli-chat-proxy failure (5xx, 401 on the minted token,
+        // network or parse error) falls through to DashboardService with the
+        // remaining shared budget.
+      }
+    }
+
+    const fallbackBudgetMs = remainingMs();
+    if (fallbackBudgetMs <= 0) throw grokBillingTimeoutError();
+    const payload = await fetchGrokCursorBilling(cursorAccessToken, { fetchImpl, env, timeoutMs: fallbackBudgetMs });
+    return {
+      configured: true,
+      error: null,
+      ...normalizeGrokCursorUsageResponse(payload),
+      cache_identity: cacheIdentity,
+    };
+  } catch (error) {
+    // A rejected Cursor session falls back to a Grok 1.x xAI login, when one
+    // is also present, before asking the user to log in again.
+    if (isGrokAuthErrorCode(error) && xaiOidc) {
+      const legacyIdentity = grokTokenSubject(grokEntryAccessToken(xaiOidc.entry));
+      onIdentity?.(legacyIdentity);
+      const legacyBudgetMs = remainingMs();
+      if (legacyBudgetMs <= 0) {
+        return { configured: true, error: grokBillingTimeoutError().message, cache_identity: legacyIdentity };
+      }
+      return fetchGrokXaiLimits({
+        home,
+        env,
+        fetchImpl,
+        timeoutMs: legacyBudgetMs,
+        deadlineMs,
+        onIdentity,
+        nowMs: effectiveNowMs,
+      });
+    }
     return {
       configured: true,
       error: error?.message || "Unknown error",
+      ...(isGrokAuthErrorCode(error) ? { auth_error: true } : {}),
+      cache_identity: cacheIdentity,
     };
   }
 }
@@ -774,9 +1389,13 @@ async function fetchGrokLimits({ home, env, fetchImpl = fetch, timeoutMs, nowMs 
 module.exports = {
   resolveGrokHome,
   resolveGrokBillingBaseUrl,
+  resolveGrokCursorRpcBaseUrl,
+  DEFAULT_CURSOR_RPC_BASE_URL,
   DEFAULT_TOKEN_ENDPOINT,
   ACCESS_TOKEN_EXPIRY_SKEW_MS,
   isGrokInstalled,
+  classifyGrokAuthScope,
+  loadGrokAuthCandidates,
   loadGrokAuthEntry,
   readGrokAccessToken,
   isGrokAccessTokenExpired,
@@ -786,11 +1405,16 @@ module.exports = {
   refreshGrokTokens,
   persistGrokRefreshedAuth,
   resolveGrokAccessToken,
+  grokTokenSubject,
+  resolveGrokCacheIdentity,
   normalizeGrokPeriodType,
   inferGrokPeriodTypeFromDates,
   sumProductUsagePercent,
   normalizeGrokProductUsage,
   normalizeGrokBillingResponse,
+  normalizeGrokCursorUsageResponse,
   fetchGrokBilling,
+  exchangeGrokCursorTokenForXai,
+  fetchGrokCursorBilling,
   fetchGrokLimits,
 };

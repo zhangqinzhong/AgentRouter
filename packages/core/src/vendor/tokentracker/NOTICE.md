@@ -196,3 +196,26 @@ December 2026 targeted backports, reviewed against upstream v1.5.62:
   The Electron quota card (`providers/local-account-snapshots.ts`) keeps the
   last meters after a failed refresh only for the same `account_key`, matching
   the tray's account-switch rule.
+- `3196fb4b`, `eb45a2c2` (#1246, v1.5.45/46) and the identity part of
+  `372168df`: Grok Build 2.0 `cursor::session` logins in `~/.grok/auth.json`.
+  No `cursor::*` scope or Cursor issuer is treated as an xAI OIDC login, so it
+  is never refreshed against an OIDC token endpoint or written back. The
+  session is exchanged in memory through `/auth/grok-build-xai-token` for the
+  cli-chat-proxy product breakdown, with Cursor DashboardService RPCs as the
+  fallback and a Grok 1.x auth.x.ai login as the fallback after a rejected
+  session. All stages share one deadline and use `redirect: "error"`.
+  AgentRouter differences: plan labels and the `/v1/settings` tier lookup are
+  not imported (the Grok card keeps the bare brand). The quota cache adapter
+  (`account-limits-cache.js`) stores a result under the `cache_identity` the
+  fetcher reports, failing closed on null, and the Grok slot passes the
+  in-flight identity through a provider timeout. The same-account Cursor Sand
+  dedup compares the Cursor CLI user id with the session subject.
+- `5425dd0b` (#1315, v1.5.61): the session browser reuses cached rows when only
+  `session_index.jsonl` changed (re-reading just the Codex title) or only a
+  transcript's ctime moved and its SHA-256 content digest still matches.
+  Grouped Claude/Codex scans that skip an unreadable file keep the count on the
+  entry, stay partial when reused and are rescanned by a refresh.
+  `codex-rollout-parser.js` gains `onSkippedFile`. Batch sources here are
+  ZCode, OpenCode, Kimi and OMP; MiMo native databases keep exact keys.
+  AgentRouter sidecar version 30 invalidates older entries, which carry no
+  digest.
