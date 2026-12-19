@@ -315,9 +315,21 @@ function computeRowCost(row) {
   );
 
   const model = String(row?.model || "").toLowerCase();
+  // Batch/Flex delivery SKUs are not Standard requests; the families added in
+  // the v1.5.62 refresh never get the long premium on them (AgentRouter's
+  // matcher can price such ids only through a published LiteLLM entry).
+  const deliveryTierRow = /(?:^|[-/:_\s.(])(?:batch|flex)(?:$|[-/:_\s.)])/i.test(model);
   const usesOpenAILongContextTier =
     model === "gpt-5.6" || model.includes("gpt-5.6-sol") || model.includes("gpt-6-astra") ||
-    model.includes("gpt-6-sol") || model.includes("gpt-6.1-sol");
+    model.includes("gpt-6-sol") || model.includes("gpt-6.1-sol") ||
+    (!deliveryTierRow && (
+      model.includes("gpt-6.1-terra") || /gpt-6[.-]2-(?:astra|sol)/.test(model) ||
+      /gpt-6[.-]3-(?:astra-healthcare|astra)(?:-?(?:low|medium|high|xhigh|max)(?:-fast)?|-fast)?$/.test(model) ||
+      // GPT-6.1 Terra Healthcare long-context tier, including the dashed
+      // gpt-6-1-terra-healthcare form. Same confirmed alias set as the matcher.
+      /(?:^|[^a-z0-9])gpt-6[.-]1-terra-healthcare(?:(?:-?(?:low|medium|high|xhigh|max)(?:-fast)?)|-fast)?$/.test(model) ||
+      // GPT-6 Luna Healthcare long-context tier. Base gpt-6-luna has none.
+      /(?:^|[^a-z0-9])gpt-6-luna-healthcare(?:(?:-?(?:low|medium|high|xhigh|max)(?:-fast)?)|-fast)?$/.test(model)));
   const bounded = (value, total) => Math.min(
     Math.max(0, Number(value) || 0), Math.max(0, Number(total) || 0),
   );

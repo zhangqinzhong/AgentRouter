@@ -55,7 +55,9 @@ function normalizeAntigravityModel(model) {
   if (/^claude-(sonnet|opus|haiku)-4\.\d+/.test(lower)) {
     return lower.replace(/^claude-(sonnet|opus|haiku)-4\.(\d+)/, "claude-$1-4-$2");
   }
-  if (lower.startsWith("gpt-oss-120b") && !lower.endsWith("-free")) return "antigravity-gpt-oss-120b";
+  // Only the published serving arms. Effort words were stripped above, so
+  // -tiered-high still lands here; unknown suffixes stay unpriced (#1236).
+  if (/^gpt-oss-120b(?:-(?:control|tiered))?$/.test(lower)) return "antigravity-gpt-oss-120b";
 
   return lower;
 }
@@ -276,6 +278,27 @@ function lookupLitellmExact(litellm, model, lookupModel, dotForm) {
   return dotExact ? { hit: true, source: "litellm:exact-dot", value: dotExact } : null;
 }
 
+// LiteLLM exact, or the bare id's entry when the model is qualified only by
+// its canonical provider (openai/gpt-…), as upstream's step 2 resolves it.
+function lookupLitellmExactOrCanonical(litellm, model, lookupModel, dotForm, lower) {
+  const published = lookupLitellmExact(litellm, model, lookupModel, dotForm);
+  if (published) return published;
+  const bare = lower.split("/").at(-1);
+  if (model.includes("/") && explicitModelProvider(model) === canonicalModelProvider(bare) &&
+    canonicalModelProvider(bare) && litellm?.[bare]) {
+    return { hit: true, source: "litellm:canonical-provider", value: litellm[bare] };
+  }
+  return null;
+}
+
+// True when the id names a provider, region or reseller other than OpenAI ahead
+// of the model name (azure/us/…, us.openai.…, databricks/system.ai.…).
+function hasNonOpenAIQualifier(id, family) {
+  const match = String(id || "").toLowerCase().match(family);
+  if (!match || !match.index) return false;
+  return id.slice(0, match.index).toLowerCase().split(/[/.:_\s-]+/).some((part) => part && part !== "openai");
+}
+
 function lookupContainedExactCaseInsensitive(table, model) {
   if (!table || !model) return null;
   const lower = model.toLowerCase();
@@ -357,6 +380,34 @@ function lookupPricing(model, { curated, litellm, source } = {}) {
     }
   }
 
+  // Source normalizers (antigravity, cursor) strip unsupported effort suffixes
+  // such as -minimal / -thinking, which would turn e.g.
+  // gpt-6-luna-healthcare-minimal into the bare curated Healthcare key. Validate
+  // the raw Healthcare suffix first; unknown suffixes stay unpriced.
+  {
+    const rawHealthcare = String(model)
+      .toLowerCase()
+      .trim()
+      .match(/(?:^|[^a-z0-9])(?:gpt-6[.-]1-terra-healthcare|gpt-6-luna-healthcare)(.*)$/);
+    if (rawHealthcare) {
+      const suffix = rawHealthcare[1];
+      if (!(suffix === "" || /^(?:(?:-?(?:low|medium|high|xhigh|max)(?:-fast)?)|-fast)$/.test(suffix))) {
+        return { hit: false, source: "miss", value: null };
+      }
+    }
+  }
+  // Cline free/pass gateway ids for the GPT-6.1 Terra / GPT-6 Luna Healthcare
+  // configurations bill nothing. Source normalizers (antigravity, claude) drop
+  // the "/", and claude drops the gateway prefix entirely, so check the raw id
+  // before the curated exact lookup can price the bare Healthcare key.
+  if (
+    /(?:^|[^a-z0-9])cline-(?:free|pass)[-/]/.test(String(model).toLowerCase()) &&
+    /gpt-6(?:[.-]1-terra|-luna)-healthcare/.test(String(model).toLowerCase()) &&
+    curated.exact?.["cline-gateway-models"]
+  ) {
+    return { hit: true, source: "curated:cline-gateway", value: curated.exact["cline-gateway-models"] };
+  }
+
   // 1. CURATED exact
   if (curated.exact && curated.exact[lookupModel]) {
     return { hit: true, source: "curated:exact", value: curated.exact[lookupModel] };
@@ -432,6 +483,38 @@ function lookupPricing(model, { curated, litellm, source } = {}) {
       return { hit: true, source: `curated:${gemini3Flash[1]}`, value: curated.exact[gemini3Flash[1]] };
     }
   }
+  // GPT-6.3 Astra and its official Healthcare configuration have confirmed rates.
+  // Same strict alias set as GPT-6.2: provider prefixes plus published reasoning
+  // effort / -fast decorations. Unknown SKUs (-pro, -effort, dated snapshots,
+  // floating aliases) must not inherit the rate via LiteLLM strip/fuzzy matching.
+  // Like the GPT-6.2 guard below, this runs before LiteLLM exact, so bare and
+  // openai/ aliases keep the curated Fast multiplier. A LiteLLM rate published
+  // for the exact regional/reseller id (azure/us/…, us.openai.…) still wins, as
+  // in the v1.5.44 rule. An unknown SKU is priced only as upstream's LiteLLM
+  // step would: an exact or canonical-provider entry for that SKU.
+  const deliveryTier = rawHasDelivery || /(?:^|[-/:_])(?:batch|flex)(?:$|[-/:_])/.test(lower);
+  const gpt63 = (dotForm || lower).trim().match(/gpt-6\.3(?:-(.*))?$/);
+  if (gpt63) {
+    if (lower.includes("cline-free/") || lower.includes("cline-pass/")) {
+      return { hit: true, source: "curated:cline-gateway", value: curated.exact["cline-gateway-models"] };
+    }
+    // Batch/Flex delivery SKUs are not Standard requests. As upstream, only a
+    // published exact or canonical-provider LiteLLM entry may price them.
+    if (deliveryTier) {
+      return lookupLitellmExactOrCanonical(litellm, model, lookupModel, dotForm, lower) ||
+        { hit: false, source: "unverified-delivery-tier", value: null };
+    }
+    const known = /^(astra-healthcare|astra)(?:-?(?:low|medium|high|xhigh|max)(?:-fast)?|-fast)?$/.exec(gpt63[1] || "");
+    const value = known && curated.exact?.[`gpt-6.3-${known[1]}`];
+    if (value) {
+      const family = /gpt-6[.-]3/;
+      const published = (hasNonOpenAIQualifier(model, family) || hasNonOpenAIQualifier(lookupModel, family)) &&
+        lookupLitellmExact(litellm, model, lookupModel, dotForm);
+      return published || { hit: true, source: "curated:gpt-6.3", value };
+    }
+    return lookupLitellmExactOrCanonical(litellm, model, lookupModel, dotForm, lower) ||
+      { hit: false, source: "miss", value: null };
+  }
   // General Astra/Sol and the specialist Astra Law / Healthcare configs have confirmed rates. Do not let
   // unknown SKUs/snapshots inherit their rates via contained/fuzzy matching.
   // Explicit curated/LiteLLM exact prices above remain authoritative.
@@ -439,6 +522,12 @@ function lookupPricing(model, { curated, litellm, source } = {}) {
   if (gpt62) {
     if (lower.includes("cline-free/") || lower.includes("cline-pass/")) {
       return { hit: true, source: "curated:cline-gateway", value: curated.exact["cline-gateway-models"] };
+    }
+    // Batch/Flex ids are not Standard requests (upstream misses them before
+    // this guard); price them only by a published LiteLLM entry.
+    if (deliveryTier) {
+      return lookupLitellmExactOrCanonical(litellm, model, lookupModel, dotForm, lower) ||
+        { hit: false, source: "unverified-delivery-tier", value: null };
     }
     const known = /^(astra-law|astra-healthcare|sol-healthcare|astra|sol)(?:-?(?:low|medium|high|xhigh|max)(?:-fast)?|-fast)?$/.exec(gpt62[1] || "");
     const value = known && curated.exact?.[`gpt-6.2-${known[1]}`];
@@ -492,6 +581,32 @@ function lookupPricing(model, { curated, litellm, source } = {}) {
     /(?:^|[\/._-])qwen4-max-preview-/.test(rawLower)
   ) {
     return { hit: false, source: "unverified-preview-snapshot", value: null };
+  }
+  // Official Healthcare configurations for GPT-6.1 Terra and GPT-6 Luna
+  // (OpenAI changelog Dec 11, 2026) have confirmed rates including cache write.
+  // Same strict alias set as GPT-6.2/6.3 Healthcare: provider prefixes plus
+  // published reasoning-effort / -fast decorations. Unknown SKUs (-pro,
+  // -preview, -latest, dated snapshots) must not inherit a rate. Runs before
+  // LiteLLM exact so a provider-qualified LiteLLM entry cannot drop the curated
+  // Fast multiplier. Curated exact hits above remain authoritative; Batch/Flex
+  // delivery SKUs and Unsloth local routes are excluded here.
+  const terraLunaHealthcare = (dotForm || lower)
+    .trim()
+    .match(/(?:^|[^a-z0-9])(gpt-6\.1-terra-healthcare|gpt-6-luna-healthcare)(.*)$/);
+  if (terraLunaHealthcare && !unpricedByNormalizer && !deliverySku) {
+    // Check the raw id too: source normalizers (antigravity, claude) drop the
+    // "/" so cline-free/gpt-6-luna-healthcare would otherwise become chargeable.
+    if (
+      lower.includes("cline-free/") || lower.includes("cline-pass/") ||
+      /(?:^|[^a-z0-9])cline-(?:free|pass)[-/]/.test(rawLower)
+    ) {
+      return { hit: true, source: "curated:cline-gateway", value: curated.exact["cline-gateway-models"] };
+    }
+    const suffix = terraLunaHealthcare[2];
+    const known = suffix === "" || /^-?(?:low|medium|high|xhigh|max)(?:-fast)?$|^-fast$/.test(suffix);
+    const value = known && curated.exact?.[terraLunaHealthcare[1]];
+    return value ? { hit: true, source: "curated:healthcare", value }
+      : { hit: false, source: "miss", value: null };
   }
   const curatedDotContainedExact = lookupContainedExactCaseInsensitive(curated.exact, dotForm);
   if (curatedDotContainedExact) {

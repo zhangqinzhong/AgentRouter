@@ -124,8 +124,8 @@ fast mode (`31929b8f`), Gemini 4 Carbon/Hydrogen and Muse Wonder Cursor
 variants plus Cursor Grok Bot subscription rows (`c58cf512`), GPT-6.2
 Astra/Sol/Astra Law Standard rates (`ce771c64`), and the bounded contained-key
 lookup that stops later numeric versions and preview SKUs from inheriting a
-base model's rate. AgentRouter does not model OpenAI speed tiers, so the GPT-6.2
-Ultrafast promotion and its session-time repricing are not part of this refresh.
+base model's rate. The GPT-6.2 Ultrafast promotion and its session-time
+repricing are not part of this refresh.
 Trae, Qoder and Antigravity collector changes do not apply to AgentRouter's
 sources.
 
@@ -151,8 +151,9 @@ quotas, Windows and macOS app fixes.
 
 Refreshed from upstream v1.5.44 (2026-12-12): Antigravity Gemini 4 and Gemini
 3.6–3.8 Flash serving-arm variants (`-control`, `-tiered`) and the `minimal`
-effort level at the published rates, with unknown suffixes left unpriced and
-`gpt-oss-120b-free` kept free (`d4373890`, #1236); MiniMax-M4 and
+effort level at the published rates, with unknown suffixes left unpriced
+(`d4373890`, #1236; Antigravity `gpt-oss-120b-free` stays unpriced in
+AgentRouter rather than free); MiniMax-M4 and
 MiniMax-M3.1-Flash rates (`4a7f4a91`, #1237). Not included from
 v1.5.35–v1.5.44: the Antigravity quota rewrite onto `agy usage --json` (it
 replaces AgentRouter's newer remote/local quota merge, and `agy` reaches the
@@ -219,3 +220,32 @@ December 2026 targeted backports, reviewed against upstream v1.5.62:
   ZCode, OpenCode, Kimi and OMP; MiMo native databases keep exact keys.
   AgentRouter sidecar version 30 invalidates older entries, which carry no
   digest.
+
+Pricing refreshed from upstream v1.5.45–v1.5.62 (2026-12-19, reviewed through
+`a31f352d`): GPT-6.3 Astra and Astra Healthcare (`ddec10b2`, #1267), GPT-6.1
+Terra and GPT-6 Luna Healthcare with raw-suffix validation and Cline gateway
+zeros (`2ac9e80d`, #1273), MiniMax-M4-Highspeed ahead of the MiniMax-M4
+contained rule (`18d4d789`, #1286), and the Antigravity `gpt-oss-120b` alias
+bounded to `-control`/`-tiered` (`fe25bd12`). The long-context premium now also
+covers GPT-6.1 Terra and GPT-6.2 Astra/Sol (upstream `2e774e82`, `ce771c64`),
+which the earlier refreshes left out of `computeRowCost`. Fast
+(`priority_multiplier`) applies to observed priority subsets, as for GPT-6.2.
+Curated entries and matcher guards are copied from upstream; `upstream-files.json`
+keeps the base-import hashes, as in earlier pricing refreshes.
+
+AgentRouter differences in that refresh: the GPT-6.3 guard sits before LiteLLM
+exact, next to AgentRouter's GPT-6.2 guard, so bare and `openai/` aliases such
+as `openai/gpt-6.3-astra` keep the curated Fast multiplier. A LiteLLM rate
+published for a regional or reseller id (`azure/us/gpt-6.3-astra`,
+`us.openai.gpt-6.3-astra`, `databricks/system.ai.gpt-6-3-astra`) still wins,
+as in the v1.5.44 rule. An unknown GPT-6.3 SKU is priced only by an exact or
+canonical-provider LiteLLM entry for that SKU, as upstream. Batch/Flex GPT-6.2
+and GPT-6.3 ids are priced likewise only by such an entry (AgentRouter's GPT-6.2
+guard used to give them the Standard rate), at Standard, and the GPT-6.1 Terra,
+GPT-6.2, GPT-6.3 and Healthcare long-context premium is never applied to
+Batch/Flex rows. The Terra/Luna Healthcare guard reuses AgentRouter's
+`unpricedByNormalizer` and `deliverySku` checks. `gpt-oss-120b-free` from
+Antigravity stays unpriced (AgentRouter keeps only OpenCode's `-free` rule).
+Not included: base `gpt-6.1-terra`/`gpt-6-luna` and the other upstream #890/#943
+curated keys (pending decision), Cloudflare/D1 rate syncs, the FreePi source,
+Cursor billing-item currency checks and session repricing by pricing revision.

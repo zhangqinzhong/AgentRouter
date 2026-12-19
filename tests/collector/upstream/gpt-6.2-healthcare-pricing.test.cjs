@@ -1,6 +1,6 @@
 // Ported from TokenTracker v1.5.32 (MIT, #1179): OpenAI GPT-6.2 Healthcare
-// configurations. AgentRouter does not model OpenAI speed or long-context
-// tiers, so only the Standard short-context rates are checked here.
+// configurations. Only the Standard short-context rates are checked here; the
+// long-context premium is covered in pricing-1.5.62.test.cjs.
 "use strict";
 
 const assert = require("node:assert/strict");
