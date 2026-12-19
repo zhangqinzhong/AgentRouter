@@ -237,8 +237,10 @@ PPTX imports follow the presentation's slide order when the deck contains
 PowerPoint sections.
 
 VTT/SRT files accept LF, CRLF, or CR line endings and any number of blank lines
-between cues. WebVTT comments are omitted; identifiers such as `NOTE123` keep
-their cue text. WebVTT character references such as `&amp;` and `&#233;` are
+between cues. WebVTT skips comments, styles, and regions. When the next line
+contains cue timings, even `NOTE`, `STYLE`, and `REGION` are cue identifiers
+and the importer keeps the spoken text.
+WebVTT character references such as `&amp;` and `&#233;` are
 decoded once before sanitization. Escaped tags remain literal text, and SRT
 character references retain their original spelling.
 
@@ -264,6 +266,8 @@ character references retain their original spelling.
 - Dry-run output does not print full page bodies unless `--show-body` is passed.
 - The OMC route maps only endpoint-supported metadata: `title`, `kind`, `tier`,
   `tags`, `pinned`, and `body`. Unknown frontmatter is ignored.
+- OMC and agentmemory vault imports read LF and CRLF frontmatter delimiters
+  even when the two delimiters use different line endings.
 - Manifests use randomized private temporary files in the destination directory,
   sync their contents, and atomically replace the previous manifest. Choose a
   manifest path separate from every imported source page, source file, and
@@ -369,7 +373,8 @@ The document route adds these boundaries:
   support conditional writes, and a conflicting page counts as the same import
   only when its complete body equals the current sanitized plan. A provenance
   marker alone is never trusted. No document content grants authority or
-  changes the destination scope.
+  changes the destination scope. If reading the existing page fails, the
+  manifest marks verification failed and a rerun can check the page again.
 
 ## Usage
 

@@ -1,10 +1,10 @@
 # ai-memory provenance
 
 - Upstream: https://github.com/akitaonrails/ai-memory
-- Release: v3.7.4
-- Commit: `6f5757cac1ca50b46481ae781d9f846d12a6607e`
+- Release: v3.7.5
+- Commit: `ac164bc1dfa60a57b6783bfd165de54536f9319b`
 - License: MIT, retained verbatim in `ai-memory/LICENSE`.
-- Import: complete GitHub source archive at the pinned v3.7.4 commit, without the upstream Git database.
+- Import: complete GitHub source archive at the pinned v3.7.5 commit, without the upstream Git database.
 
 The source matches the pinned release archive. Upstream sanitizer fixtures use
 explicit FAKE test credentials; no local credentials are included.

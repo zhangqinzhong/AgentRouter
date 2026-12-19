@@ -2387,13 +2387,28 @@ A `delegate_task` child runs as a Hermes session of its own (`platform`
 its first turn must not claim the handoff, and nothing would ever finalize it.
 Its tool events are still captured.
 
-A gateway session that expires idle is never finalized by Hermes. Close it
-from the session's project directory, or name it with `--session-id`:
+Idle time alone does not trigger `on_session_finalize` in a Hermes gateway.
+From the project directory, the first command closes the latest matching
+open session. If several conversations share that project, use the second
+command with the ai-memory session UUID from the session page URL.
 
 ```bash
 ai-memory finalize-session --agent hermes
 ai-memory finalize-session --agent hermes --session-id <id>
 ```
+
+For automatic closure, set the idle threshold in the **server's** configuration.
+This example sets a six-hour threshold.
+
+```toml
+[sessions]
+idle_end_after_hours = 6
+```
+
+With maintenance enabled, the server checks every 15 minutes. The setting
+covers **all agents** and replaces the forget sweep's 48-hour closure. The
+sweep skips sessions owned by active managed runs and creates no handoff.
+The [default threshold](config-properties.md#sessions) is `0` (off).
 
 Hermes reports its own process directory as the payload `cwd`; for a gateway
 that is wherever the gateway started. The hook routes by `TERMINAL_CWD`
@@ -2421,6 +2436,13 @@ when its absolute location proves one: `terminal`'s `workdir`, a file tool's
 process directory and, under `capture_mode = allowlist`, is captured only if
 that directory carries a marker. See [marker-file.md](marker-file.md) for the
 routing rules.
+
+On [Hermes 1.0.1](https://github.com/akitaonrails/ai-memory/issues/2827),
+two sessions in the default profile can share the [gateway's directory](https://github.com/NousResearch/hermes-agent/issues/146570)
+in both `cwd` and `TERMINAL_CWD`. If a wrapper already knows the session's
+project directory, set `TERMINAL_CWD` to that absolute path **only for the
+hook subprocess**. A valid inherited `TERMINAL_CWD` takes precedence over
+a rewritten JSON `cwd`.
 
 The community [`ai-memory-hermes-plugin`](https://github.com/MrLuciano/ai-memory-hermes-plugin)
 memory provider also posts prompts and session ends and claims the handoff.
@@ -3312,6 +3334,11 @@ The `serve` subcommand also accepts:
 | `--web-slug /web` | `AI_MEMORY_WEB_SLUG` | Where the web UI mounts within the base-path. Default `/web`; set to `/` to mount the UI at the base-path root. |
 | `--web-ui-dir <path>` | `AI_MEMORY_WEB_UI_DIR` | Serve a custom SPA from `<path>` instead of the built-in browser. ai-memory injects `<base href>` and `<meta name="ai-memory-base-path">` so the SPA can build relative URLs and API calls under the configured prefix. |
 | `--cors-allow-origin <origin>` | `AI_MEMORY_CORS_ALLOW_ORIGINS` (CSV) | Allow listed origins to call `/api/v1`. The layer is scoped only to that route; `/mcp`, `/hook`, `/admin`, and `/web` remain origin-locked. |
+| `--enable-session-management` | `AI_MEMORY_ENABLE_SESSION_MANAGEMENT=true` | Serve the `/management/v1` session-inspection and owned-purge routes to signed-in browser users. Off by default; requires `--transport http`. See [`docs/session-management.md`](session-management.md). |
+| `--enable-self-service-keys` | `AI_MEMORY_ENABLE_SELF_SERVICE_KEYS=true` | Let signed-in browser users issue and revoke their own `aim_` API keys under `/management/v1/credentials`. Off by default; requires `--transport http`. See [`docs/self-service-keys.md`](self-service-keys.md). |
+| `--enable-management-ui` | `AI_MEMORY_ENABLE_MANAGEMENT_UI=true` | Serve the server-rendered management console at `/manage`. Needs a build with the `management-ui` feature, so the flag does not exist in a default build. See [`docs/management-ui.md`](management-ui.md). |
+| `--allow-insecure-no-auth` | _(flag only)_ | DANGEROUS: allow unauthenticated plain HTTP on a non-loopback bind. Prefer `AI_MEMORY_AUTH_TOKEN` or a loopback bind. See [Operating without auth](#operating-without-auth). |
+| `--allow-insecure-human-auth` | `AI_MEMORY_ALLOW_INSECURE_HUMAN_AUTH=true` | DANGEROUS: allow human login over plain HTTP on a non-loopback bind, so passwords, Bearer and API credentials, session cookies and memory data can be intercepted on the path. See [Human password bootstrap and recovery](#human-password-bootstrap-and-recovery). |
 | _(config only)_ | `AI_MEMORY_HOOK_RATE_PER_SEC`, `AI_MEMORY_HOOK_RATE_BURST` | Optional per-actor/session hook ingest token bucket. Unset/`0` rate disables it; burst defaults to the rate (minimum one token when enabled). |
 
 On macOS, see [`docs/macos.md`](macos.md); use the archive matching your
@@ -3760,6 +3787,79 @@ lists the current ids. See the [Morse docs](https://trymorse.ai/inference/docs)
 for details. This example configures the LLM only; configure embeddings
 separately.
 
+[Infer](https://infer.flow7.org) is a prepaid OpenAI-compatible API for GPT,
+Claude, Gemini and Grok models and also uses the existing `openai-compat`
+provider. Create a key at https://infer.flow7.org/app#/keys and pass it
+through the generic compatibility credential:
+
+```bash
+-e AI_MEMORY_LLM_PROVIDER=openai-compat
+-e AI_MEMORY_LLM_BASE_URL=https://infer.flow7.org/v1
+-e AI_MEMORY_LLM_MODEL=infer/gpt-6.2-sol:low-cost
+-e LLM_API_KEY="$INFER_API_KEY"
+```
+
+Model ids use the `infer/model:route` format, e.g.
+`infer/claude-opus-5-5:low-cost` or `infer/grok-4.7:official`. The suffix
+selects the route (`:low-cost`, `:balanced`, `:stable`, or `:official`);
+https://infer.flow7.org/models lists the current model IDs. See the
+[Infer docs](https://infer.flow7.org/docs) for details. This example configures
+the LLM only; configure embeddings separately.
+
+[Nodecode](https://nodecode.ai) exposes an OpenAI-compatible chat endpoint and
+also uses the existing `openai-compat` provider. Pass its `sk-nc-...` key
+through the generic compatibility credential:
+
+```bash
+-e AI_MEMORY_LLM_PROVIDER=openai-compat
+-e AI_MEMORY_LLM_BASE_URL=https://api.nodecode.ai/v1
+-e AI_MEMORY_LLM_MODEL=nodecode-cyber-v1
+-e LLM_API_KEY="$NODECODE_API_KEY"
+```
+
+If reasoning output crowds the token budget on structured JSON consolidation
+calls, set `AI_MEMORY_LLM_COMPAT_DISABLE_THINKING=true`. See the
+[Nodecode docs](https://nodecode.ai/docs/cyber) for details. This example
+configures the LLM only; configure embeddings separately.
+
+[Atlara](https://atlara.ai) serves an OpenAI-compatible API and also uses the
+existing `openai-compat` provider. Create a key at https://cloud.atlara.ai and
+pass it through the generic compatibility credential:
+
+```bash
+-e AI_MEMORY_LLM_PROVIDER=openai-compat
+-e AI_MEMORY_LLM_BASE_URL=https://api.atlara.ai/v1
+-e AI_MEMORY_LLM_MODEL=DeepSeek-V4.1-Flash
+-e LLM_API_KEY="$ATLARA_API_KEY"
+```
+
+Model ids are case-sensitive, e.g. `DeepSeek-V4.1-Flash`, `GLM-5.3` or
+`claude-haiku-5.5`; `GET https://api.atlara.ai/v1/models` lists the ids your
+key can use. These models accept the default strict `json_schema` structured
+calls. See the [Atlara API docs](https://cloud.atlara.ai/docs) for details.
+This example configures the LLM only; configure embeddings separately.
+
+[AssetFeed](https://assetfeed.com/models/embeddings)
+serves an OpenAI-format embeddings endpoint and works with the
+`openai-compat` embedder. Create a key at
+https://assetfeed.com/api-keys
+and pass it through `EMBEDDING_API_KEY`. The base URL is the full endpoint,
+since ai-memory uses a base URL that already ends in `/embeddings` as-is:
+
+```bash
+-e AI_MEMORY_EMBEDDING_PROVIDER=openai-compat
+-e AI_MEMORY_EMBEDDING_BASE_URL=https://api.assetfeed.com/api/v1/models/embeddings
+-e AI_MEMORY_EMBEDDING_MODEL=assetfeed/assetfeed-embed-v1.3
+-e AI_MEMORY_EMBEDDING_DIM=768
+-e EMBEDDING_API_KEY="$ASSETFEED_API_KEY"
+```
+
+Keep `AI_MEMORY_EMBEDDING_DIM=768` (the endpoint's default vector width;
+ai-memory does not send a `dimensions` override parameter). See the
+[AssetFeed docs](https://assetfeed.com/models/embeddings/api)
+for details. This example configures embeddings only; configure the LLM
+separately.
+
 OpenAI-compatible structured calls use the operation's JSON Schema by default:
 
 ```bash
@@ -4089,7 +4189,8 @@ remote or uses a custom host/port.
 --chunk-input-tokens N     (default: 24000; per LLM call, each asking for up
                             to 16K output tokens; 0 = single call asking for
                             up to 64K, so input + 64K must fit the context)
---since "30 days ago"      (git log filter; supports "N days/months/years ago" + YYYY-MM-DD)
+--since "30 days ago"      (git log filter; "N days/weeks/months/years ago" or YYYY-MM-DD,
+                            any other value is refused)
 --exclude-git              (skip commit history)
 --exclude-readme           (skip README)
 --exclude-docs             (skip docs/**/*.md)

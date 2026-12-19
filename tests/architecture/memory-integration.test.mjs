@@ -14,7 +14,7 @@ test("memory is bundled for desktop, CLI, and Docker instead of downloaded at ru
 });
 
 test("memory keeps upstream provenance and exposes profile-scoped client integration", () => {
-  assert.match(read("vendor/ai-memory.UPSTREAM.md"), /6f5757cac1ca50b46481ae781d9f846d12a6607e/);
+  assert.match(read("vendor/ai-memory.UPSTREAM.md"), /ac164bc1dfa60a57b6783bfd165de54536f9319b/);
   assert.match(read("vendor/ai-memory/LICENSE"), /MIT License/);
   const ui = read("packages/ui/src/pages/home/components/memory.tsx");
   assert.doesNotMatch(ui, /<iframe|<webview|dangerouslySetInnerHTML/);
@@ -36,4 +36,15 @@ test("bundled memory version matches the runtime supervisor and provenance", () 
   const supervisor = read("packages/core/src/memory/service.ts").match(/export const MEMORY_VERSION = "([^"]+)"/);
   assert.equal(supervisor?.[1], memoryVersion);
   assert.ok(read("vendor/ai-memory.UPSTREAM.md").includes(`Release: v${memoryVersion}`));
+});
+
+// The runtime manifest, the provenance file and the vendored source must all name one upstream release.
+test("bundled memory source commit and vendored source match the pinned release", () => {
+  const runtime = read("build/ai-memory-runtime.mjs");
+  const memoryVersion = runtime.match(/export const memoryVersion = "([^"]+)"/)?.[1];
+  const sourceCommit = runtime.match(/sourceCommit: "([0-9a-f]{40})"/)?.[1];
+  assert.ok(memoryVersion && sourceCommit);
+  assert.ok(read("vendor/ai-memory.UPSTREAM.md").includes(`- Commit: \`${sourceCommit}\``));
+  assert.match(read("vendor/ai-memory/Cargo.toml"), new RegExp(`\\nversion = "${memoryVersion.replaceAll(".", "\\.")}"\\n`));
+  assert.equal([...runtime.matchAll(/\["ai-memory-[a-z0-9_-]+\.(?:tar\.gz|zip)", "[0-9a-f]{64}"\]/g)].length, 5);
 });

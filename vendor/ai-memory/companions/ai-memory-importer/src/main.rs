@@ -1404,36 +1404,31 @@ fn parse_markdown(input: &str) -> Result<ParsedMarkdown> {
 }
 
 /// Split a Markdown page into its YAML frontmatter mapping (when the block
-/// is a mapping) and its body. The fence is found the way
-/// `ai_memory_wiki::markdown::parse` finds it: past a leading UTF-8 BOM, and
-/// with either LF or CRLF fence lines, since a wiki checked out on Windows
-/// with `core.autocrlf=true` has CRLF throughout. Missing it dropped kind,
-/// tier, tags and pin, and imported the YAML block as body text.
+/// is a mapping) and its body. Each fence accepts LF or CRLF independently
+/// because a file can have mixed line endings. The body keeps its original
+/// bytes, and a leading UTF-8 BOM marks the encoding rather than content.
 fn split_frontmatter(input: &str) -> Result<(Option<YamlMap>, String)> {
     let input = input.strip_prefix('\u{FEFF}').unwrap_or(input);
-    let (rest, newline) = if let Some(rest) = input.strip_prefix("---\r\n") {
-        (Some(rest), "\r\n")
-    } else {
-        (input.strip_prefix("---\n"), "\n")
-    };
-    let close = format!("\n---{newline}");
-    let Some(rest) = rest else {
+    let Some(rest) = input
+        .strip_prefix("---\r\n")
+        .or_else(|| input.strip_prefix("---\n"))
+    else {
         return Ok((None, input.to_owned()));
     };
     // The closing fence may also end the file with no line ending after it.
-    let split = if let Some(body) = rest.strip_prefix(&close[1..]) {
-        Some(("", body))
-    } else if rest == "---" {
-        Some(("", ""))
-    } else {
-        rest.find(&close)
-            .map(|end| (&rest[..end], &rest[end + close.len()..]))
-            .or_else(|| rest.strip_suffix("\n---").map(|yaml| (yaml, "")))
-    };
+    let mut offset = 0;
+    let split = rest.split_inclusive('\n').find_map(|line| {
+        let line_start = offset;
+        offset += line.len();
+        matches!(line, "---\r\n" | "---\n" | "---").then(|| (&rest[..line_start], &rest[offset..]))
+    });
     let Some((yaml, body)) = split else {
         return Ok((None, input.to_owned()));
     };
-    let yaml = yaml.trim_end_matches('\r');
+    let yaml = yaml
+        .strip_suffix('\n')
+        .unwrap_or(yaml)
+        .trim_end_matches('\r');
     let value: serde_json::Value =
         serde_saphyr::from_str_with_options(yaml, frontmatter_parse_options())
             .context("parse YAML frontmatter")?;
@@ -1736,7 +1731,8 @@ impl ImportClient {
         if !resp.status().is_success() {
             bail!("list destination pages failed: HTTP {}", resp.status());
         }
-        let pages: PageListBody = resp.json().await?;
+        let pages: PageListBody =
+            mcp::read_capped_json(resp, "page listing", mcp::MAX_LISTING_RESPONSE_BYTES).await?;
         Ok(pages
             .into_pages()
             .into_iter()
@@ -1771,7 +1767,7 @@ impl ImportClient {
         if !resp.status().is_success() {
             bail!("write-page failed: HTTP {}", resp.status());
         }
-        Ok(resp.json().await?)
+        mcp::read_capped_json(resp, "write-page", mcp::MAX_RESPONSE_BYTES).await
     }
 
     async fn post_hook_batch(&self, events: &[PlannedHookEvent]) -> Result<HookBatchDelivery> {
@@ -1793,8 +1789,7 @@ impl ImportClient {
             )
             .await?;
         let status = resp.status();
-        let ack = resp
-            .json()
+        let ack = mcp::read_capped_json(resp, "hook batch", mcp::MAX_RESPONSE_BYTES)
             .await
             .with_context(|| format!("hook batch returned HTTP {status} with an invalid ack"))?;
         Ok(HookBatchDelivery { status, ack })
@@ -1824,6 +1819,69 @@ mod tests {
         assert_eq!(enc("My App"), "My%20App");
         assert_eq!(enc("a+b"), "a%2Bb");
         assert_eq!(enc_path("omc/my notes.md"), "omc/my%20notes.md");
+    }
+
+    #[tokio::test]
+    async fn rest_import_client_refuses_oversized_response_bodies() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for len in [
+                mcp::MAX_LISTING_RESPONSE_BYTES + 1,
+                mcp::MAX_RESPONSE_BYTES + 1,
+                mcp::MAX_RESPONSE_BYTES + 1,
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut scratch = [0_u8; 4096];
+                let _ = stream.read(&mut scratch).await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {len}\r\nconnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let (client, _) = ImportClient::build_with_token(&format!("http://{addr}"), None).unwrap();
+
+        let err = client.existing_paths("w", "p").await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("page listing response exceeds"),
+            "{err:#}"
+        );
+
+        let err = client
+            .write_page(&WritePageRequest {
+                workspace: "w".into(),
+                project: "p".into(),
+                path: "notes/a.md".into(),
+                body: "ok".into(),
+                title: None,
+                kind: None,
+                tier: "semantic".into(),
+                tags: Vec::new(),
+                pinned: false,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("write-page response exceeds"),
+            "{err:#}"
+        );
+
+        let err = client
+            .post_hook_batch(&[])
+            .await
+            .err()
+            .expect("oversized hook batch ack must fail");
+        assert!(
+            format!("{err:#}").contains("hook batch response exceeds"),
+            "{err:#}"
+        );
+
+        server.await.unwrap();
     }
     use crate::test_http::{read_http_request, respond_json};
     use std::net::TcpListener;
@@ -2035,6 +2093,27 @@ mod tests {
         assert_eq!(bom.tier.as_deref(), Some("procedural"));
         assert_eq!(bom.title.as_deref(), Some("Body"));
         assert_eq!(bom.body, "# Body\ntext");
+    }
+
+    #[test]
+    fn parses_omc_frontmatter_with_mixed_line_endings() {
+        let body = "# Body\r\ntext\n---\r\nmore text\n";
+        for (open, close) in [("---\r\n", "---\n"), ("---\n", "---\r\n")] {
+            let input = format!(
+                "{open}title: Metadata title\r\nkind: rule\ntier: procedural\r\n\
+                 tags: [ops]\npinned: true\r\nnotes: |-\n  ---\r\n{close}{body}"
+            );
+            let parsed = parse_markdown(&input).unwrap();
+            assert_eq!(parsed.title.as_deref(), Some("Metadata title"));
+            assert_eq!(parsed.kind.as_deref(), Some("rule"));
+            assert_eq!(parsed.tier.as_deref(), Some("procedural"));
+            assert_eq!(parsed.tags, vec!["ops"]);
+            assert!(parsed.pinned);
+            assert_eq!(parsed.body, body);
+        }
+
+        let empty = parse_markdown("---\r\n---\n# Body\r\n").unwrap();
+        assert_eq!(empty.body, "# Body\r\n");
     }
 
     #[test]

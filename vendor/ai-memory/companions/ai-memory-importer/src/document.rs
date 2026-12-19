@@ -305,12 +305,17 @@ pub(crate) async fn run(args: DocumentArgs) -> Result<()> {
             manifest.write(manifest_path)?;
         }
         Err(error) if error.downcast_ref::<PreconditionFailed>().is_some() => {
-            let current = client
+            let current = match client
                 .mcp_read_page(&plan.workspace, &plan.project, None, &plan.destination_path)
                 .await
-                .with_context(|| {
-                    format!("reading {} after a refused write", plan.destination_path)
-                })?;
+                .with_context(|| format!("reading {} after a refused write", plan.destination_path))
+            {
+                Ok(current) => current,
+                Err(error) => {
+                    manifest.fail(manifest_path, &error)?;
+                    return Err(error);
+                }
+            };
             if let Some(error) = current.unverifiable(&plan.destination_path) {
                 manifest.fail(manifest_path, &error)?;
                 return Err(error);
@@ -1249,12 +1254,6 @@ fn extract_transcript(bytes: &[u8], webvtt: bool) -> Result<String> {
         if webvtt && block_index == 0 && first.starts_with("WEBVTT") {
             continue;
         }
-        // A cue identifier may start with NOTE; only a complete NOTE token
-        // introduces a comment: https://www.w3.org/TR/webvtt1/#webvtt-comment-block
-        let comment = first == "NOTE" || first.starts_with("NOTE ") || first.starts_with("NOTE\t");
-        if webvtt && (matches!(first, "STYLE" | "REGION") || comment) {
-            continue;
-        }
         let timing_index = if is_timing_line(first) {
             Some(0)
         } else if lines.get(1).is_some_and(|line| is_timing_line(line)) {
@@ -1262,6 +1261,12 @@ fn extract_transcript(bytes: &[u8], webvtt: bool) -> Result<String> {
         } else {
             None
         };
+        // A timing line on line two makes the first line a cue identifier,
+        // even when it looks like metadata. https://www.w3.org/TR/webvtt1/#collect-a-webvtt-block
+        let comment = first == "NOTE" || first.starts_with("NOTE ") || first.starts_with("NOTE\t");
+        if webvtt && timing_index.is_none() && (matches!(first, "STYLE" | "REGION") || comment) {
+            continue;
+        }
         let payload_start = timing_index.map_or(0, |index| index + 1);
         for line in &lines[payload_start..] {
             if line.is_empty() {
@@ -2685,6 +2690,22 @@ mod tests {
     }
 
     #[test]
+    fn webvtt_distinguishes_cue_identifiers_from_metadata_blocks() {
+        let vtt = b"WEBVTT\n\n\
+            STYLE\n::cue { color: lime; }\n\n\
+            REGION\nid:intro\nwidth:40%\n\n\
+            NOTE a comment\nNot spoken\n\n\
+            STYLE\n00:00.000 --> 00:01.000\nFirst\n\n\
+            REGION\n00:01.000 --> 00:02.000\nSecond\n\n\
+            NOTE\n00:02.000 --> 00:03.000\nThird\n\n\
+            NOTE followup\n00:03.000 --> 00:04.000\nFourth\n";
+        assert_eq!(
+            extract_transcript(vtt, true).unwrap().trim(),
+            "First\n\nSecond\n\nThird\n\nFourth"
+        );
+    }
+
+    #[test]
     fn webvtt_keeps_cues_whose_identifiers_only_start_with_note() {
         let vtt = b"WEBVTT\n\nNOTE an actual comment\nNot spoken\n\nNOTEworthy\n00:00:01.000 --> 00:00:02.000\nKeep this fact\n\nNOTE123\n00:00:03.000 --> 00:00:04.000\nKeep this too\n\nNOTE\tanother comment\nNot spoken either\n\nNOTE\nNot spoken at all\n";
         assert_eq!(
@@ -2884,6 +2905,44 @@ mod tests {
         let recorded: serde_json::Value =
             serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
         assert_eq!(recorded["status"], "failed");
+    }
+
+    #[tokio::test]
+    async fn a_failed_rerun_read_marks_the_document_manifest_failed() {
+        let temp = TempDir::new().unwrap();
+        let file = temp.path().join("notes.md");
+        fs::write(&file, "# Notes\n\nOne durable fact.").unwrap();
+        let server = MockServer::start(&[("w", "p")]);
+        let manifest = temp.path().join("manifest.json");
+        let recorded = || -> serde_json::Value {
+            serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap()
+        };
+
+        run(apply_args(&file, &server.url, &manifest))
+            .await
+            .unwrap();
+        let page_id = recorded()["page_id"].clone();
+        server.state().fail_read_page = true;
+        let error = run(apply_args(&file, &server.url, &manifest))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("503"), "{error:#}");
+        let failure = recorded();
+        assert_eq!(failure["status"], "failed");
+        assert!(failure["error"].as_str().unwrap().contains("refused write"));
+        assert!(
+            failure["error"].as_str().unwrap().contains("503"),
+            "{failure}"
+        );
+        assert_eq!(server.state().stored_versions(), 1);
+
+        server.state().fail_read_page = false;
+        run(apply_args(&file, &server.url, &manifest))
+            .await
+            .unwrap();
+        assert_eq!(recorded()["status"], "present");
+        assert_eq!(recorded()["page_id"], page_id);
+        assert_eq!(server.state().stored_versions(), 1);
     }
 
     /// The server returns 12,000 characters of a body unless asked for more,

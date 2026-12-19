@@ -1144,6 +1144,20 @@ ai_memory_auth_header_file() {
     [ -r "$_amhf" ] && printf '%s' "$_amhf"
 }
 
+# Stage `AI_MEMORY_AUTH_TOKEN` as a 0600 `Authorization:` header file inside
+# the 0700 data dir and print its path. Same contract as the installed
+# `auth-header` above, derived from the environment instead, so the bearer
+# never reaches curl's argv where `ps` can read it (#552). The per-process
+# name keeps concurrent hooks from clobbering each other; the caller removes
+# the file once the POST is done.
+ai_memory_env_token_header_file() {
+    _ametd=$(ai_memory_state_dir) || return 0
+    [ -d "$_ametd" ] || return 0
+    _ametf="$_ametd/auth-header.$$"
+    (umask 077 && printf 'Authorization: Bearer %s\n' "$AI_MEMORY_AUTH_TOKEN" > "$_ametf") 2>/dev/null || return 0
+    printf '%s' "$_ametf"
+}
+
 # Mint the key before the first POST so an ambiguous delivery and its spool
 # replay carry the same identity. The server can then discard a replay whose
 # original response was lost after the observation committed.
@@ -1186,11 +1200,26 @@ ai_memory_post_hook() {
     _amurl=$(ai_memory_url_with_ingest_key "$1")
     _ambody=$(cat)
     _amhdr=$(ai_memory_auth_header_file || printf '')
+    _amenvhdr=''
+    _aminline=''
     if [ -n "${AI_MEMORY_AUTH_TOKEN:-}" ]; then
+        # Stage the bearer in a 0600 header file so it never reaches curl's
+        # argv (#552), then let the file branch below carry it. The inline
+        # header stays as the fallback for a read-only data dir, because an
+        # unauthenticated request would come back 4xx, which the spool
+        # deliberately does not retry.
+        _amenvhdr=$(ai_memory_env_token_header_file || printf '')
+        if [ -n "$_amenvhdr" ]; then
+            _amhdr="$_amenvhdr"
+        else
+            _aminline="Authorization: Bearer $AI_MEMORY_AUTH_TOKEN"
+        fi
+    fi
+    if [ -n "$_aminline" ]; then
         _amcode=$(printf '%s' "$_ambody" | curl -s --noproxy '*' --max-time 0.2 -H "X-AI-Memory-Client: hook-sh" -o /dev/null \
             -w '%{http_code}' -X POST "$_amurl" \
             -H "Content-Type: application/json" \
-            -H "Authorization: Bearer $AI_MEMORY_AUTH_TOKEN" \
+            -H "$_aminline" \
             --data-binary @- 2>/dev/null) || _amcode=000
     elif [ -n "$_amhdr" ]; then
         # `-H @file`: curl reads the header from disk, so the bearer never
@@ -1206,6 +1235,7 @@ ai_memory_post_hook() {
             -H "Content-Type: application/json" \
             --data-binary @- 2>/dev/null) || _amcode=000
     fi
+    [ -z "$_amenvhdr" ] || rm -f "$_amenvhdr"
     case "$_amcode" in
         2*) ai_memory_kick_drain ;;
         408|425|429) ai_memory_spool_event "$_amurl" "$_ambody" ;;
@@ -1250,14 +1280,28 @@ ai_memory_get_handoff() {
         esac
     fi
     _amhdr=$(ai_memory_auth_header_file)
+    _amenvhdr=''
+    _aminline=''
     if [ -n "${AI_MEMORY_AUTH_TOKEN:-}" ]; then
+        # Same staging as `ai_memory_post_hook`: keep the bearer out of argv
+        # (#552), falling back to an inline header only when the data dir
+        # cannot take the file.
+        _amenvhdr=$(ai_memory_env_token_header_file || printf '')
+        if [ -n "$_amenvhdr" ]; then
+            _amhdr="$_amenvhdr"
+        else
+            _aminline="Authorization: Bearer $AI_MEMORY_AUTH_TOKEN"
+        fi
+    fi
+    if [ -n "$_aminline" ]; then
         _amhandoff=$(curl -s --noproxy '*' --max-time 1.0 -H "X-AI-Memory-Client: hook-sh" -w '\n%{http_code}' "$_amurl" \
-            -H "Authorization: Bearer $AI_MEMORY_AUTH_TOKEN") || return $?
+            -H "$_aminline") || return $?
     elif [ -n "$_amhdr" ]; then
         _amhandoff=$(curl -s --noproxy '*' --max-time 1.0 -H "X-AI-Memory-Client: hook-sh" -w '\n%{http_code}' "$_amurl" -H @"$_amhdr") || return $?
     else
         _amhandoff=$(curl -s --noproxy '*' --max-time 1.0 -H "X-AI-Memory-Client: hook-sh" -w '\n%{http_code}' "$_amurl") || return $?
     fi
+    [ -z "$_amenvhdr" ] || rm -f "$_amenvhdr"
     # Appending the status preserves the body's final newlines in the command
     # substitution. Redirect and error bodies must never become agent context.
     _amhandoff_code=${_amhandoff##*'
@@ -1402,6 +1446,25 @@ ai_memory_spool_token() {
         | head -n 1 | tr -d '\r\n'
 }
 
+# The spool's documented file cap: at most 10,000 entries. `hook_spool.rs`
+# refuses a new event at the same cap for the native writer
+# (`MAX_SPOOL_FILES`), so the script writers have to enforce it too: a host
+# whose server stays unreachable otherwise grows this directory without bound.
+# Expiry is the drain's job, exactly as it is on the native path
+# (`hook_spool.rs` `MAX_AGE_MS`), so nothing here reaps an entry that is still
+# waiting to be delivered. Silent on purpose: a hook's stderr reaches the agent
+# as noise, and `ai-memory status` reports the backlog.
+# `AI_MEMORY_SPOOL_MAX_FILES` exists for the test suite; the native writer
+# keeps its fixed cap.
+ai_memory_spool_make_room() {
+    _amsdir_room="$1"
+    _amscap=${AI_MEMORY_SPOOL_MAX_FILES:-10000}
+    # Count finished entries only, like the PowerShell writer: an in-flight
+    # `*.json.tmp` or the drain's recovery directory is not a queued event.
+    _amscount=$(LC_ALL=C ls -1 "$_amsdir_room" 2>/dev/null | grep -c '\.json$' || true)
+    [ "$_amscount" -lt "$_amscap" ]
+}
+
 # Persist one undelivered event. Best-effort on top of best-effort capture:
 # every failure path returns 0 so a hook never fails because of the spool.
 ai_memory_spool_event() {
@@ -1410,6 +1473,7 @@ ai_memory_spool_event() {
     _amsdir=$(ai_memory_spool_dir)
     mkdir -p "$_amsdir" 2>/dev/null || return 0
     chmod 700 "$_amsdir" 2>/dev/null || true
+    ai_memory_spool_make_room "$_amsdir" || return 0
     _amstok=$(ai_memory_spool_token)
     _amsnow=$(ai_memory_now_ms)
     AI_MEMORY_SPOOL_SEQ=$((${AI_MEMORY_SPOOL_SEQ:-0} + 1))

@@ -3298,6 +3298,11 @@ O subcomando `serve` também aceita:
 | `--web-slug /web` | `AI_MEMORY_WEB_SLUG` | Onde a UI web é montada dentro do base-path. Padrão `/web`; defina como `/` para montar a UI na raiz do base-path. |
 | `--web-ui-dir <path>` | `AI_MEMORY_WEB_UI_DIR` | Serve uma SPA personalizada de `<path>` em vez do navegador integrado. O ai-memory injeta `<base href>` e `<meta name="ai-memory-base-path">` para que a SPA possa construir URLs relativas e chamadas de API sob o prefixo configurado. |
 | `--cors-allow-origin <origin>` | `AI_MEMORY_CORS_ALLOW_ORIGINS` (CSV) | Permite que as origens listadas chamem `/api/v1`. A camada é delimitada apenas a essa rota; `/mcp`, `/hook`, `/admin` e `/web` permanecem bloqueados por origem. |
+| `--enable-session-management` | `AI_MEMORY_ENABLE_SESSION_MANAGEMENT=true` | Serve as rotas `/management/v1` de inspeção de sessões e de purga de sessões próprias a usuários autenticados no navegador. Desativado por padrão; exige `--transport http`. Consulte [`docs/session-management.md`](session-management.md). |
+| `--enable-self-service-keys` | `AI_MEMORY_ENABLE_SELF_SERVICE_KEYS=true` | Permite que usuários autenticados no navegador emitam e revoguem suas próprias chaves de API `aim_` em `/management/v1/credentials`. Desativado por padrão; exige `--transport http`. Consulte [`docs/self-service-keys.md`](self-service-keys.md). |
+| `--enable-management-ui` | `AI_MEMORY_ENABLE_MANAGEMENT_UI=true` | Serve o console de gerenciamento renderizado no servidor em `/manage`. Precisa de um build com a feature `management-ui`, então a flag não existe em um build padrão. Consulte [`docs/management-ui.md`](management-ui.md). |
+| `--allow-insecure-no-auth` | _(somente flag)_ | PERIGOSO: permite HTTP sem autenticação em um bind fora do loopback. Prefira `AI_MEMORY_AUTH_TOKEN` ou um bind de loopback. Consulte [Operando sem autenticação](#operando-sem-autenticação). |
+| `--allow-insecure-human-auth` | `AI_MEMORY_ALLOW_INSECURE_HUMAN_AUTH=true` | PERIGOSO: permite login humano por HTTP puro em um bind fora do loopback, então senhas, credenciais Bearer e de API, cookies de sessão e dados de memória podem ser interceptados no caminho. Consulte [Bootstrap e recuperação de senha humana](#bootstrap-e-recuperação-de-senha-humana). |
 | _(config only)_ | `AI_MEMORY_HOOK_RATE_PER_SEC`, `AI_MEMORY_HOOK_RATE_BURST` | Token bucket opcional de ingestão de hook por ator/sessão. Taxa não definida/`0` o desativa; o burst tem como padrão a taxa (mínimo de um token quando ativado). |
 
 No macOS, consulte [`docs/macos.md`](macos.md); use o arquivo compactado correspondente à sua
@@ -3755,6 +3760,62 @@ lista os ids atuais. Consulte a [documentação do Morse](https://trymorse.ai/in
 para detalhes. Este exemplo configura apenas o LLM; configure embeddings
 separadamente.
 
+O [Infer](https://infer.flow7.org) é uma API pré-paga compatível com a OpenAI
+para modelos GPT, Claude, Gemini e Grok e também usa o provedor `openai-compat`
+existente. Crie uma chave em https://infer.flow7.org/app#/keys e passe-a pela
+credencial genérica de compatibilidade:
+
+```bash
+-e AI_MEMORY_LLM_PROVIDER=openai-compat
+-e AI_MEMORY_LLM_BASE_URL=https://infer.flow7.org/v1
+-e AI_MEMORY_LLM_MODEL=infer/gpt-6.2-sol:low-cost
+-e LLM_API_KEY="$INFER_API_KEY"
+```
+
+Ids de modelo usam o formato `infer/model:route`, por exemplo
+`infer/claude-opus-5-5:low-cost` ou `infer/grok-4.7:official`. O sufixo seleciona
+a rota (`:low-cost`, `:balanced`, `:stable` ou `:official`);
+https://infer.flow7.org/models lista os IDs de modelo atuais. Consulte a
+[documentação do Infer](https://infer.flow7.org/docs) para detalhes. Este exemplo
+configura apenas o LLM; configure embeddings separadamente.
+
+O [Nodecode](https://nodecode.ai) expõe um endpoint de chat compatível com a
+OpenAI e também usa o provedor `openai-compat` existente. Passe sua chave
+`sk-nc-...` pela credencial genérica de compatibilidade:
+
+```bash
+-e AI_MEMORY_LLM_PROVIDER=openai-compat
+-e AI_MEMORY_LLM_BASE_URL=https://api.nodecode.ai/v1
+-e AI_MEMORY_LLM_MODEL=nodecode-cyber-v1
+-e LLM_API_KEY="$NODECODE_API_KEY"
+```
+
+Se a saída de raciocínio ocupar o orçamento de tokens em chamadas estruturadas
+de consolidação em JSON, defina `AI_MEMORY_LLM_COMPAT_DISABLE_THINKING=true`.
+Consulte a [documentação do Nodecode](https://nodecode.ai/docs/cyber) para
+detalhes. Este exemplo configura apenas o LLM; configure embeddings
+separadamente.
+
+O [AssetFeed](https://assetfeed.com/models/embeddings) fornece um endpoint de
+embeddings no formato da OpenAI e funciona com o embedder `openai-compat`. Crie
+uma chave em https://assetfeed.com/api-keys e passe-a por `EMBEDDING_API_KEY`.
+A URL base é o endpoint completo, pois o ai-memory usa uma URL base que já
+termina em `/embeddings` sem modificá-la:
+
+```bash
+-e AI_MEMORY_EMBEDDING_PROVIDER=openai-compat
+-e AI_MEMORY_EMBEDDING_BASE_URL=https://api.assetfeed.com/api/v1/models/embeddings
+-e AI_MEMORY_EMBEDDING_MODEL=assetfeed/assetfeed-embed-v1.3
+-e AI_MEMORY_EMBEDDING_DIM=768
+-e EMBEDDING_API_KEY="$ASSETFEED_API_KEY"
+```
+
+Mantenha `AI_MEMORY_EMBEDDING_DIM=768` (a dimensão padrão de vetor do endpoint;
+o ai-memory não envia um parâmetro de substituição `dimensions`). Consulte a
+[documentação do AssetFeed](https://assetfeed.com/models/embeddings/api) para
+detalhes. Este exemplo configura apenas os embeddings; configure o LLM
+separadamente.
+
 Chamadas estruturadas compatíveis com OpenAI usam o JSON Schema da operação por padrão:
 
 ```bash
@@ -4083,7 +4144,8 @@ remoto ou usar um host/porta personalizado.
 --chunk-input-tokens N     (default: 24000; per LLM call, each asking for up
                             to 16K output tokens; 0 = single call asking for
                             up to 64K, so input + 64K must fit the context)
---since "30 days ago"      (git log filter; supports "N days/months/years ago" + YYYY-MM-DD)
+--since "30 days ago"      (git log filter; "N days/weeks/months/years ago" or YYYY-MM-DD,
+                            any other value is refused)
 --exclude-git              (skip commit history)
 --exclude-readme           (skip README)
 --exclude-docs             (skip docs/**/*.md)

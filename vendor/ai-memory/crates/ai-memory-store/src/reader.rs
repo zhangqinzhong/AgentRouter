@@ -6067,7 +6067,7 @@ impl ReaderPool {
     /// caller can tell a short session from a partially visible one. `total`
     /// counts the in-scope rows matching the page's kind and query filters, so
     /// paginating needs no second round-trip; a zero `limit` returns no rows
-    /// but still reports both counts.
+    /// but still reports both counts. The counts and records use one snapshot.
     ///
     /// The query goes through the same FTS5 normalization as
     /// [`Self::search_observations_for_project`] and is dropped when nothing
@@ -6101,6 +6101,7 @@ impl ReaderPool {
         };
         let (limit, offset) = (page.limit, page.offset);
         self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
             // `?` is positional-by-order: session, scope, then the optional
             // MATCH term and kind list, then LIMIT/OFFSET on the page query.
             let mut sql_params: Vec<Value> = Vec::with_capacity(kinds.len() + 6);
@@ -6145,12 +6146,12 @@ impl ReaderPool {
                 predicate.push(')');
             }
 
-            let total: i64 = conn.query_row(
+            let total: i64 = tx.query_row(
                 &format!("SELECT COUNT(*) {source}{predicate}"),
                 params_from_iter(sql_params.iter()),
                 |row| row.get(0),
             )?;
-            let elided: i64 = conn.query_row(
+            let elided: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM observations \
                  WHERE session_id = ?1 AND NOT (workspace_id = ?2 AND project_id = ?3)",
                 params![
@@ -6174,7 +6175,7 @@ impl ReaderPool {
                      ORDER BY observations.created_at {direction}, observations.id {direction} \
                      LIMIT ? OFFSET ?"
                 );
-                let mut stmt = conn.prepare(&sql)?;
+                let mut stmt = tx.prepare(&sql)?;
                 let rows = stmt.query_map(
                     params_from_iter(sql_params.iter()),
                     row_to_observation_record,
@@ -8086,6 +8087,56 @@ impl ReaderPool {
                 let path = PagePath::new(path)?;
                 let vector = bytes_to_f32_vec(&vec_bytes, dim)?;
                 out.push(StoredEmbedding { id, path, vector });
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Load matching vectors for a caller-bounded set of latest page IDs.
+    /// Unlike [`Self::load_embeddings`], this never decodes unrelated vectors.
+    ///
+    /// # Errors
+    /// Propagates SQL, pool, and malformed embedding errors.
+    pub async fn embedding_vectors_for_pages(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        page_ids: Vec<PageId>,
+        provider: String,
+        model: String,
+        dim: u32,
+    ) -> StoreResult<std::collections::HashMap<PageId, Vec<f32>>> {
+        if page_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        self.with_conn(move |conn| {
+            let (values_clause, mut sql_params) = id_values_clause(&page_ids);
+            sql_params.extend([
+                Value::Blob(workspace_id.as_bytes().to_vec()),
+                Value::Blob(project_id.as_bytes().to_vec()),
+                Value::Text(provider),
+                Value::Text(model),
+                Value::Integer(i64::from(dim)),
+            ]);
+            // Drive both primary-key lookups from the small requested set.
+            let sql = format!(
+                "WITH requested(id) AS (VALUES {values_clause}) \
+                 SELECT pages.id, page_embeddings.vector \
+                 FROM requested \
+                 CROSS JOIN pages ON pages.id = requested.id \
+                 CROSS JOIN page_embeddings ON page_embeddings.page_id = pages.id \
+                 WHERE pages.workspace_id = ? AND pages.project_id = ? AND pages.is_latest = 1 \
+                   AND page_embeddings.provider = ? AND page_embeddings.model = ? \
+                   AND page_embeddings.dim = ?"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(sql_params.iter()))?;
+            let mut out = std::collections::HashMap::new();
+            while let Some(row) = rows.next()? {
+                let id = PageId::from_slice(&row.get::<_, Vec<u8>>(0)?)?;
+                let vector = bytes_to_f32_vec(&row.get::<_, Vec<u8>>(1)?, dim)?;
+                out.insert(id, vector);
             }
             Ok(out)
         })
@@ -13591,13 +13642,14 @@ impl ReaderPool {
         workspace: &str,
         project: &str,
     ) -> StoreResult<Vec<PageSummary>> {
-        self.list_latest_pages(workspace, project, false).await
+        self.list_latest_pages(workspace, project, false, None)
+            .await
     }
 
     /// [`Self::list_pages`] without the pages whose `expires_at` TTL has
-    /// passed. The web tree, the namespace listing and the `/api/v1` page
-    /// lists read this, so a listing hides an expired page the way search
-    /// and recent do; an exact-path read still returns it.
+    /// passed. The web tree and the `/api/v1` page lists use this, so a
+    /// listing hides an expired page the way search and recent do; an
+    /// exact-path read still returns it.
     ///
     /// # Errors
     /// Propagates any SQL or pool error.
@@ -13606,18 +13658,39 @@ impl ReaderPool {
         workspace: &str,
         project: &str,
     ) -> StoreResult<Vec<PageSummary>> {
-        self.list_latest_pages(workspace, project, true).await
+        self.list_latest_pages(workspace, project, true, None).await
     }
 
-    /// The query behind both listings; `hide_expired` adds the TTL guard.
+    /// Latest unexpired pages under a literal directory path in one project.
+    ///
+    /// `namespace` omits the trailing slash. Matching is case-sensitive and
+    /// includes nested directories.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn list_unexpired_namespace_pages(
+        &self,
+        workspace: &str,
+        project: &str,
+        namespace: &str,
+    ) -> StoreResult<Vec<PageSummary>> {
+        self.list_latest_pages(workspace, project, true, Some(namespace))
+            .await
+    }
+
     async fn list_latest_pages(
         &self,
         workspace: &str,
         project: &str,
         hide_expired: bool,
+        namespace: Option<&str>,
     ) -> StoreResult<Vec<PageSummary>> {
         let workspace = workspace.to_owned();
         let project = project.to_owned();
+        // In binary path order, every string starting with "dir/" is below
+        // "dir0": `0` immediately follows `/`. SQLite can seek between these
+        // bounds using idx_pages_latest_path, including for non-ASCII names.
+        let bounds = namespace.map(|name| (format!("{name}/"), format!("{name}0")));
         self.with_conn(move |conn| {
             let kind_expr = page_kind_expr("pg.path", "pg.frontmatter_json");
             let ttl = if hide_expired {
@@ -13625,67 +13698,34 @@ impl ReaderPool {
             } else {
                 String::new()
             };
+            // The range parameters follow the TTL one when it is bound.
+            let range = match (bounds.is_some(), hide_expired) {
+                (false, _) => "",
+                (true, true) => " AND pg.path >= ?4 AND pg.path < ?5",
+                (true, false) => " AND pg.path >= ?3 AND pg.path < ?4",
+            };
             let mut stmt = conn.prepare(&format!(
                 "SELECT pg.path, pg.title, {kind_expr} AS kind, \
                         pg.tier, pg.updated_at \
                  FROM pages pg \
                  JOIN projects p ON p.id = pg.project_id \
                  JOIN workspaces w ON w.id = pg.workspace_id \
-                 WHERE w.name = ?1 AND p.name = ?2 AND pg.is_latest = 1{ttl} \
+                 WHERE w.name = ?1 AND p.name = ?2 AND pg.is_latest = 1{ttl}{range} \
                  ORDER BY pg.path ASC"
             ))?;
             let now = now_us();
-            let mut bound: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(3);
+            let mut bound: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(5);
             bound.push(&workspace);
             bound.push(&project);
             if hide_expired {
                 bound.push(&now);
             }
+            if let Some((start, end)) = &bounds {
+                bound.push(start);
+                bound.push(end);
+            }
             let rows = stmt.query_map(params_from_iter(bound.iter()), PageSummary::from_row)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
-        })
-        .await
-    }
-
-    /// Whether `(workspace, project)` holds a live page whose path starts with
-    /// `prefix`.
-    ///
-    /// The `/web` namespace route answers a directory-shaped path with a
-    /// listing and everything else with a 404. Deciding which by loading the
-    /// project's whole page table made any unmatched path, including a stale
-    /// link or a probe, cost a full read of every page in the project. The
-    /// question is asked on its own here, with `LIMIT 1`.
-    ///
-    /// `prefix` is a literal path prefix, normally `"<namespace>/"`. The
-    /// pattern escapes `%`, `_` and `\`, so a namespace like `notes_2026`
-    /// matches its own name and not `notesX2026`. Expired pages do not count,
-    /// the same way [`Self::list_unexpired_pages`] hides them.
-    ///
-    /// # Errors
-    /// Propagates any SQL or pool error.
-    pub async fn has_unexpired_page_under_prefix(
-        &self,
-        workspace: &str,
-        project: &str,
-        prefix: &str,
-    ) -> StoreResult<bool> {
-        let workspace = workspace.to_owned();
-        let project = project.to_owned();
-        let pattern = format!("{}%", like_escape(prefix));
-        self.with_conn(move |conn| {
-            let ttl = not_expired("pg", "?4");
-            let mut stmt = conn.prepare(&format!(
-                "SELECT 1 FROM pages pg \
-                 JOIN projects p ON p.id = pg.project_id \
-                 JOIN workspaces w ON w.id = pg.workspace_id \
-                 WHERE w.name = ?1 AND p.name = ?2 AND pg.is_latest = 1{ttl} \
-                   AND pg.path LIKE ?3 ESCAPE '\\' \
-                 LIMIT 1"
-            ))?;
-            let now = now_us();
-            let bound: Vec<&dyn rusqlite::ToSql> = vec![&workspace, &project, &pattern, &now];
-            let found = stmt.exists(params_from_iter(bound.iter()))?;
-            Ok(found)
         })
         .await
     }
@@ -17220,7 +17260,10 @@ impl SessionObservationSnapshot<'_> {
         // leading-shape test, not SQL-expressible, and a session's titles are
         // bounded and small, so windowing happens in Rust over the kept set.
         let mut stmt = self.conn.prepare_cached(
-            "SELECT title FROM observations \
+            "SELECT title, \
+                    CASE WHEN substr(ltrim(title, ' ' || char(9) || char(10) || char(13)), 1, 15) = 'Delegated task ' \
+                         THEN substr(body, 1, 1024) END \
+             FROM observations \
              WHERE session_id = ?1 AND kind = ?2 \
                AND workspace_id = ?3 AND project_id = ?4 \
              ORDER BY created_at ASC, rowid ASC",
@@ -17232,12 +17275,17 @@ impl SessionObservationSnapshot<'_> {
                 self.workspace_id,
                 self.project_id,
             ],
-            |row| row.get::<_, String>(0),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
         )?;
         let mut titles = Vec::new();
-        for title in rows {
-            let title = title?;
-            if !ai_memory_core::looks_like_machine_turn(&title) {
+        for entry in rows {
+            let (title, body_prefix) = entry?;
+            let is_machine = ai_memory_core::looks_like_machine_turn(&title)
+                || body_prefix
+                    .as_deref()
+                    .filter(|b| !b.is_empty())
+                    .is_some_and(ai_memory_core::looks_like_machine_turn);
+            if !is_machine {
                 titles.push(title);
             }
         }
@@ -17275,7 +17323,12 @@ impl SessionObservationSnapshot<'_> {
         mut visit: impl FnMut(&str, Option<&str>) -> bool,
     ) -> StoreResult<()> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT title, CASE WHEN instr(title, ?3) > 0 THEN body END \
+            "SELECT title, \
+                    CASE \
+                        WHEN instr(title, ?3) > 0 THEN body \
+                        WHEN substr(ltrim(title, ' ' || char(9) || char(10) || char(13)), 1, 15) = 'Delegated task ' \
+                             THEN substr(body, 1, 1024) \
+                    END \
              FROM observations WHERE session_id = ?1 AND kind = ?2 \
                AND workspace_id = ?4 AND project_id = ?5 \
              ORDER BY created_at ASC, rowid ASC",
@@ -18005,7 +18058,7 @@ pub(crate) fn normalize_cwd(p: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-fn is_windows_style_path(path: &str) -> bool {
+pub(crate) fn is_windows_style_path(path: &str) -> bool {
     let bytes = path.as_bytes();
     (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
         || path.starts_with("//")
@@ -18694,6 +18747,78 @@ fn open_read_only(path: &Path) -> StoreResult<Connection> {
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn scoped_observation_page_counts_and_rows_share_a_snapshot() {
+        use crate::integration::{observe, scope, session};
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let (ws, project) = scope(&store, "local", "app").await;
+        let session = session(&store, ws, project).await;
+        let (_, other) = scope(&store, "local", "other").await;
+        observe(&store, ws, other, session, "other project").await;
+        let page = super::ObservationPage {
+            limit: 10,
+            offset: 0,
+            order: super::ObservationOrder::Asc,
+            kinds: None,
+            query: None,
+        };
+
+        // Both counts are already done when the detail query first reads the
+        // body column. Commit a normal write at that point on the writer actor.
+        let mut writer = Some(Arc::clone(&store));
+        let runtime = tokio::runtime::Handle::current();
+        let mut reader = super::checkout(&store.reader.inner).unwrap();
+        reader
+            .0
+            .authorizer(Some(move |context: AuthContext<'_>| {
+                if let AuthAction::Read {
+                    table_name: "observations",
+                    column_name: "body",
+                } = context.action
+                    && let Some(store) = writer.take()
+                {
+                    runtime.block_on(observe(
+                        &store,
+                        ws,
+                        project,
+                        session,
+                        "concurrent observation",
+                    ));
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+        super::checkin(&store.reader.inner, reader);
+
+        let before = store
+            .reader
+            .session_observations_scoped(ws, project, session, page.clone())
+            .await
+            .unwrap();
+        let after = store
+            .reader
+            .session_observations_scoped(ws, project, session, page)
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                before.total,
+                before.records.len(),
+                before.elided_other_scope
+            ),
+            (0, 0, 1)
+        );
+        assert_eq!(
+            (after.total, after.records.len(), after.elided_other_scope),
+            (1, 1, 1)
+        );
+        assert_eq!(after.records[0].body, "concurrent observation");
+    }
 
     #[tokio::test]
     async fn reader_connections_configure_cache_mmap_and_temp_store() {

@@ -5,15 +5,15 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-export const memoryVersion = "3.7.4";
+export const memoryVersion = "3.7.5";
 // Release assets are pinned independently of the release API. Downloading a
 // replacement under the same tag cannot silently replace the bundled runtime.
 const assets = {
-  "darwin-arm64": ["ai-memory-macos-aarch64.tar.gz", "7fef6c992c8682d5cfee00a5a70649c2c797768dfbe9a15a46bbe2b41acc83f2"],
-  "darwin-x64": ["ai-memory-macos-x86_64.tar.gz", "6d4c9efa8cddd3b09fbe54b01015acd3b61736cd49e4e81c63d3ece5e17a6860"],
-  "linux-arm64": ["ai-memory-linux-aarch64.tar.gz", "703c03a03e3f347b0cc35b4f7b90d990f79bfff95c0fa24b3a52ca5919fe83cf"],
-  "linux-x64": ["ai-memory-linux-x86_64.tar.gz", "45e29934f9c25f8a09f5a62d0a90e33a54bb60f2f800e5ea44e4778f560e27dd"],
-  "win32-x64": ["ai-memory-windows-x86_64.zip", "d8d4ea768919512d695b78f98a209ce27c59ae76e29fbd11f30004fd76420b69"]
+  "darwin-arm64": ["ai-memory-macos-aarch64.tar.gz", "0778983ea1e072d7d0e8deced591827d0287658009250713e1da8f756122d5d0"],
+  "darwin-x64": ["ai-memory-macos-x86_64.tar.gz", "5d18d51222fbd286e8fba189c3e9c6900632351059c9fa5ec9cf988f5774ffc2"],
+  "linux-arm64": ["ai-memory-linux-aarch64.tar.gz", "5e934d18dcabdb996cca7b9f98315fff97656522d7ee297b00af0a0287294b97"],
+  "linux-x64": ["ai-memory-linux-x86_64.tar.gz", "e9579b045c90376efa853b06ee4619894d428e2bde7f09e83af898651356d77a"],
+  "win32-x64": ["ai-memory-windows-x86_64.zip", "993a35603df975c4e7bcde4d197a2ebff5b2acf598227c258b81f523e2b66b74"]
 };
 
 export async function prepareMemoryRuntime({ platform = process.platform, arch = process.arch, fromSource = process.env.AR_MEMORY_BUILD_FROM_SOURCE === "1" } = {}) {
@@ -55,7 +55,7 @@ export async function prepareMemoryRuntime({ platform = process.platform, arch =
       cpSync(path.join(root, "vendor", "ai-memory", "LICENSE"), path.join(stage, "LICENSE"));
       if (platform !== "win32") chmodSync(path.join(stage, executable), 0o755);
       const binarySha256 = createHash("sha256").update(readFileSync(path.join(stage, executable))).digest("hex");
-      writeFileSync(path.join(stage, "manifest.json"), JSON.stringify({ version: memoryVersion, platform, arch, binarySha256, sourceCommit: "6f5757cac1ca50b46481ae781d9f846d12a6607e", archiveSha256: fromSource ? null : asset[1] }, null, 2));
+      writeFileSync(path.join(stage, "manifest.json"), JSON.stringify({ version: memoryVersion, platform, arch, binarySha256, sourceCommit: "ac164bc1dfa60a57b6783bfd165de54536f9319b", archiveSha256: fromSource ? null : asset[1] }, null, 2));
       renameSync(stage, destination);
     } finally {
       rmSync(stage, { recursive: true, force: true });
