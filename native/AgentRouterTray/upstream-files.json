@@ -14,7 +14,7 @@
   "Models/SyncResponse.swift": "723eb310536e57576eb2e65f873817c81e0ca0b8de1777b90a2921bc0f72ba60",
   "Models/Subscription.swift": "039d491c32ef7c46a22fb50ce27a81f1aa2fdbe0ca9c0ee967bfc3007636652e",
   "Models/ServerHealthCheckPolicy.swift": "38347e0cb948a52cb357a560120e66817e1de042689e3f9e465ec8271b5f32d7",
-  "Models/BackgroundRefreshPolicy.swift": "3d86d44a2ad564d3a6179e5212acdc486ca9a2d13f885c0615802018afdd1e60",
+  "Models/BackgroundRefreshPolicy.swift": "bfb21f9a5bb336b591c515fd8864008b385013cbed062ab7c7d5904ab76c736a",
   "Models/HourlyUsage.swift": "ed312ee2269269762ad6138d0b77d45d6b619b69ebde0fdd3ab715587c57b737",
   "Models/TokenTotals.swift": "019f534d83466a759b1da76288dd68b9275760e15b9248a6fd6938a41ec3d14b",
   "Models/MenuBarIconStyle.swift": "1917108c92ede2a8b8b505dcb46fc05cb8798d1f4c777f75ef7ae34999b67c93",

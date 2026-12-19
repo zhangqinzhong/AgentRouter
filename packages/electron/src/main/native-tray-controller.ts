@@ -1,4 +1,5 @@
 import { nativeMenuData } from "./native-menu-data";
+import { PausableRefreshTimer } from "./native-tray-refresh-timer";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
@@ -12,7 +13,7 @@ import type { AppConfig } from "@agentrouter/core/contracts/app";
 // this private pipe; configuration credentials and request bodies never do.
 export class NativeTrayController {
   private child?: ChildProcessWithoutNullStreams;
-  private timer?: NodeJS.Timeout;
+  private readonly refreshTimer = new PausableRefreshTimer(() => { void this.refresh(); }, 15000);
   private readyTimeout?: NodeJS.Timeout;
   private unsubscribe?: () => void;
   private stopped = false;
@@ -39,6 +40,7 @@ export class NativeTrayController {
         else if (event.event === "about") { app.showAboutPanel(); }
         else if (event.event === "launchAtLogin") { const enabled = event.value === "true"; app.setLoginItemSettings({openAtLogin:enabled}); void loadAppConfig().then(config=>saveAppConfig({...config,launchAtLogin:enabled})).then(config=>this.refresh(config)); }
         else if (event.event === "quit") app.quit();
+        else if (event.event === "backgroundRefresh") this.refreshTimer.setPaused(event.value === "paused");
 
         else if (event.event === "ready" || event.event === "refresh") { if (this.readyTimeout) clearTimeout(this.readyTimeout); void this.refresh(); }
       } catch { /* Ignore incomplete or unknown native messages. */ }
@@ -52,13 +54,13 @@ export class NativeTrayController {
     child.once("exit", exited);
     this.readyTimeout = setTimeout(exited, 10000);
     this.unsubscribe = onUsageRecorded(() => { this.send({type:"activity"}); });
-    this.timer = setInterval(() => { void this.refresh(); }, 15000);
+    this.refreshTimer.start();
     return true;
   }
   hide(): void { this.send({ type: "hide" }); }
   destroy(): void { this.stopped = true; this.stop(); }
   private stop(): void {
-    if (this.timer) clearInterval(this.timer);
+    this.refreshTimer.stop();
     if (this.readyTimeout) clearTimeout(this.readyTimeout);
     this.unsubscribe?.(); this.unsubscribe = undefined;
     const child = this.child; this.child = undefined;

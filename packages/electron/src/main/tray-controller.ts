@@ -1,5 +1,6 @@
 import { NativeTrayController } from "./native-tray-controller";
-import { BrowserWindow, Menu, Tray, app, nativeImage, nativeTheme, screen, type BrowserWindowConstructorOptions } from "electron";
+import { PausableRefreshTimer, SessionActivityPause } from "./native-tray-refresh-timer";
+import { BrowserWindow, Menu, Tray, app, nativeImage, nativeTheme, powerMonitor, screen, type BrowserWindowConstructorOptions } from "electron";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { deflateSync } from "node:zlib";
@@ -33,7 +34,8 @@ class TrayController {
   private detailPopover?: BrowserWindow;
   private ignorePopoverBlurUntil = 0;
   private popover?: BrowserWindow;
-  private refreshTimer?: NodeJS.Timeout;
+  private readonly refreshTimer = new PausableRefreshTimer(() => { this.refreshUsageTitle(); }, 15_000);
+  private sessionActivity?: SessionActivityPause;
   private suppressMainWindowActivationUntil = 0;
   private tray?: Tray;
   private trayBalanceProgress?: TrayBalanceProgressConfig;
@@ -70,14 +72,17 @@ class TrayController {
     this.applyTrayTitle(trayTokenFallbackTitle);
     this.tray.on("click", () => {
       this.suppressMainWindowActivation();
+      this.sessionActivity?.noteUserInteraction();
       this.togglePopover();
     });
     this.tray.on("double-click", () => {
       this.suppressMainWindowActivation();
+      this.sessionActivity?.noteUserInteraction();
       this.showMainWindow();
     });
     this.tray.on("right-click", () => {
       this.suppressMainWindowActivation();
+      this.sessionActivity?.noteUserInteraction();
       this.showContextMenu();
     });
     void this.refreshIconFromConfig();
@@ -89,9 +94,11 @@ class TrayController {
       this.refreshUsageTitle();
     });
     this.refreshUsageTitle();
-    this.refreshTimer = setInterval(() => {
-      this.refreshUsageTitle();
-    }, 15_000);
+    // Only the fallback tray polls usage and provider limits itself; skip
+    // that while the screen is locked or the machine is suspended.
+    this.refreshTimer.start();
+    this.sessionActivity = new SessionActivityPause(powerMonitor, this.refreshTimer);
+    this.sessionActivity.start();
   }
 
   hidePopover(): void {
@@ -111,10 +118,9 @@ class TrayController {
     if (process.platform === "win32") {
       nativeTheme.off("updated", this.handleNativeThemeUpdated);
     }
-    if (this.refreshTimer) {
-      clearInterval(this.refreshTimer);
-      this.refreshTimer = undefined;
-    }
+    this.sessionActivity?.stop();
+    this.sessionActivity = undefined;
+    this.refreshTimer.stop();
     this.unsubscribeUsageUpdates?.();
     this.unsubscribeUsageUpdates = undefined;
     if (this.detailPopover && !this.detailPopover.isDestroyed()) {

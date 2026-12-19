@@ -10,6 +10,7 @@ import SwiftUI
  var island: DynamicIslandController!
  var defaultsObserver: NSObjectProtocol?
  var expectedShowStats: Bool?
+ var suspension: BackgroundRefreshSuspensionCoordinator!
  func applicationDidFinishLaunching(_ note: Notification) {
   NSApp.setActivationPolicy(.accessory)
   let iconURL = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().appendingPathComponent(AppBrand.iconFile)
@@ -19,6 +20,17 @@ import SwiftUI
   pet = DesktopPetWindowController(viewModel: viewModel)
   island = DynamicIslandController(viewModel: viewModel)
   status = StatusBarController(viewModel: viewModel, serverManager: server, launchAtLoginManager: login, desktopPetController: pet, dynamicIslandController: island)
+  // Pause tray polling while the display sleeps, the screen is locked or
+  // another user session owns the console; the host pauses its timer too.
+  let model = viewModel
+  suspension = BackgroundRefreshSuspensionCoordinator(actions: .init(
+   pause: { model.pauseBackgroundRefresh() },
+   resume: { model.resumeBackgroundRefresh() },
+   catchUp: { now in await model.catchUpAfterWakeOrSessionActive(now: now) },
+   publish: { paused in emit("backgroundRefresh", paused ? "paused" : "active") }
+  ))
+  viewModel.onUserInteraction = { [weak self] in self?.suspension.reconcileUserInteraction() }
+  suspension.startObserving()
   defaultsObserver = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object:nil, queue:.main) { [weak self] _ in
    guard let delegate = self else { return }
    Task { @MainActor in
@@ -44,7 +56,10 @@ import SwiftUI
    DispatchQueue.main.async { NSApp.terminate(nil) }
   }
   Task {
-   await viewModel.loadAll(); viewModel.startAutoRefresh()
+   // Launched while locked or asleep: the first popover open or the
+   // unlock/wake catch-up performs the initial load instead.
+   if !viewModel.isBackgroundRefreshPaused { await viewModel.loadAll() }
+   viewModel.startAutoRefresh()
    let summary: [String: Any] = ["today": viewModel.todayTokens, "total": viewModel.totalTokens, "models": viewModel.topModels.count, "daily": viewModel.daily.count, "heatmapWeeks": viewModel.heatmap?.weeks.count ?? 0, "online": viewModel.serverOnline]
    if let data=try? JSONSerialization.data(withJSONObject:summary),let value=String(data:data,encoding:.utf8){emit("loaded",value)}
   }

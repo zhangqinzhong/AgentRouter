@@ -29,4 +29,13 @@ hashes are tracked in local-view-overrides.json; upstream hashes remain unchange
 Backported from TokenTracker `aa3ef598` (v1.5.46): `CodexLimits.accountKey`,
 replacing retained Codex windows from another account in `displayRecord`, and
 `WeeklyLimitResetDetector` clearing only `codex.*` baselines on an account
-switch. The polling-pause and menu-item changes of that commit are not included.
+switch. Its menu-item changes are not included; the polling pause is described below.
+
+Background refresh pauses while the display sleeps, the screen is locked or
+another user session owns the console, following TokenTracker v1.5.46
+(62a5d503 with the aa3ef598 guards). `Models/BackgroundRefreshPolicy.swift` is
+the v1.5.46 file unchanged. The session probe, sleep/lock observers and wake
+catch-up that TokenTracker keeps in `TokenTrackerBarApp.swift` live in
+`BackgroundRefreshSuspension.swift`. AgentRouter has no local server health loop
+to pause; instead the tray reports the paused state to the host, which stops its
+periodic preference refresh until the session is active again.
