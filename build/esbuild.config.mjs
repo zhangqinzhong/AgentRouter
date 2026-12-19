@@ -1,5 +1,6 @@
 import {buildSessionRuntime} from "./session-runtime.mjs";
 import {gatewayResponsesErrorsPlugin} from "./patches/gateway-responses-errors.mjs";
+import { validateSandboxedPreloadBundles } from "./sandboxed-preload-guard.mjs";
 import esbuild from "esbuild";
 import { spawn } from "node:child_process";
 import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -553,6 +554,7 @@ export async function buildMain(options = {}) {
       path.join(out, "tokentracker/lib/kimi-profile.LICENSE"));
   }
   validateLightweightMcpBundles(mainBuildResult.metafile);
+  validateSandboxedPreloadBundles(mainBuildResult.metafile, { workingDir: projectRoot });
 }
 
 export async function buildBotGatewaySdkRuntime(options = {}) {

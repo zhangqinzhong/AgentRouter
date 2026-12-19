@@ -1,7 +1,7 @@
 import {sessionWorkspace} from "@agentrouter/core/sessions/workspace";
 import {getLocalSessionTranscript,getLocalUsagePage,getLocalUsageTrend,getLocalUsageHeatmap,getLocalUsageSessions,getLocalUsageCategories} from "@agentrouter/core/collector/usage-page";
 import { memoryService } from "@agentrouter/core/memory/service";
-import { app, BrowserWindow, dialog, ipcMain, nativeImage, session, shell, WebContentsView, type OpenDialogOptions, type Rectangle, type SaveDialogOptions } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, nativeImage, session, shell, WebContentsView, type Rectangle, type SaveDialogOptions } from "electron";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -38,6 +38,7 @@ import { detectProviderIcon } from "@agentrouter/core/providers/icons";
 import { fetchProviderManifest } from "@agentrouter/core/providers/manifest-service";
 import { getLocalAgentProviderCandidates, importLocalAgentProvider, probeLocalAgentProvider } from "@agentrouter/core/agents/local-providers/service";
 import { isLaunchAtLoginSupported, syncLaunchAtLogin } from "./launch-at-login";
+import { createPluginDirectoryPicker } from "./plugin-directory-dialog";
 import { getProviderCatalogModels } from "@agentrouter/core/providers/model-catalog";
 import { getOpenRouterProviderCatalog } from "@agentrouter/core/providers/openrouter-provider-catalog";
 import { getProviderPresets } from "@agentrouter/core/providers/presets/index";
@@ -59,6 +60,7 @@ import { registerProviderAccountWebContentFetchHandler } from "./provider-accoun
 import windowsManager from "./windows";
 import { CLAUDE_DESIGN_PLUGIN_ID, GATEWAY_PLUGIN_PERMISSION_IDS, GATEWAY_PLUGIN_SURFACE_IDS, type AgentAnalysisFilter, type AgentAnalysisTracePayloadRequest, type ApiKeyConfig, type AppCaptureElementPngRequest, type AppCaptureElementPngResult, type AppConfig, type AppDataExportResult, type AppImageExportTargetRequest, type AppImageExportTargetResult, type AppInfo, type AppRenderHtmlPngRequest, type AppRenderHtmlPngResult, type AppSaveConfigOptions, type BotGatewayQrLoginCancelRequest, type BotGatewayQrLoginStartRequest, type BotGatewayQrLoginWaitRequest, type BotGatewayQrWindowCloseRequest, type BotGatewayQrWindowOpenRequest, type ChromeLoginImportRequest, type GatewayPluginAppConfig, type GatewayPluginPermission, type GatewayPluginSurface, type GatewayProviderConnectivityCheckRequest, type GatewayProviderProbeCandidatesRequest, type GatewayProviderProbeRequest, type GatewayStatus, type LocalAgentProviderImportRequest, type OpenRouterProviderCatalogRequest, type PluginDependency, type PluginDirectorySelection, type ProfileApplyResult, type ProfileOpenRequest, type ProfileOpenResult, type ProviderAccountResetRequest, type ProviderAccountSnapshotRequestOptions, type ProviderAccountTestRequest, type ProviderCatalogModelsRequest, type ProviderIconDetectionRequest, type ProviderManifestFetchRequest, type RequestLogListFilter, type RouteScriptTestRequest, type RouteScriptValidationRequest, type UsageDateRange, type UsageStatsFilter, type UsageStatsRange } from "@agentrouter/core/contracts/app";
 const imageExportTargets = new Map<string, string>();
+const pluginDirectoryPicker = createPluginDirectoryPicker();
 const gatewayPluginPermissionIdSet = new Set<string>(GATEWAY_PLUGIN_PERMISSION_IDS);
 const gatewayPluginSurfaceIdSet = new Set<string>(GATEWAY_PLUGIN_SURFACE_IDS);
 
@@ -183,15 +185,12 @@ ipcMain.handle(IPC_CHANNELS.appSetProxyNetworkCaptureEnabled, (_event, enabled: 
 });
 ipcMain.handle(IPC_CHANNELS.appSelectPluginDirectory, async (event) => {
   const window = BrowserWindow.fromWebContents(event.sender);
-  const options: OpenDialogOptions = {
-    buttonLabel: "Select plugin",
-    properties: ["openDirectory"],
-    title: "Select plugin directory"
-  };
+  const options = pluginDirectoryPicker.options();
   const result = window ? await dialog.showOpenDialog(window, options) : await dialog.showOpenDialog(options);
   if (result.canceled || result.filePaths.length === 0) {
     return undefined;
   }
+  pluginDirectoryPicker.remember(result.filePaths);
   return inspectPluginDirectory(result.filePaths[0]);
 });
 ipcMain.handle(IPC_CHANNELS.appOpenExternal, async (_event, url: string) => {

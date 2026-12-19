@@ -30,6 +30,7 @@ import { IPC_CHANNELS } from "@agentrouter/core/contracts/ipc-channels";
 import { APP_NAME } from "@agentrouter/core/config/constants";
 import { pluginService } from "@agentrouter/core/plugins/service";
 import { chromeLoginImportService } from "./chrome-login-import";
+import { writeClipboardText } from "./clipboard-text";
 
 type BrowserTab = BuiltInBrowserTabState & {
   view: WebContentsView;
@@ -685,7 +686,9 @@ class BuiltInBrowserService {
           label: "Open Link in System Browser"
         },
         {
-          click: () => clipboard.writeText(params.linkURL),
+          click: () => {
+            void writeClipboardText(clipboard, params.linkURL);
+          },
           label: "Copy Link"
         },
         { type: "separator" }

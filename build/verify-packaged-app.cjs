@@ -2,19 +2,21 @@ const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 
-const betterSqliteNativeRelativePath = path.join(
-  "app.asar.unpacked",
-  "node_modules",
-  "better-sqlite3",
-  "build",
-  "Release",
-  "better_sqlite3.node",
-);
+// better-sqlite3 13+ is a Node-API addon. Its lib/binding.js loads a deliberate
+// source build from build/Release first and otherwise
+// prebuilds/<platform|linuxmusl>-<arch>.node, which the npm package ships for
+// every supported target. Only the .node files are unpacked from app.asar.
 const betterSqlitePackageRelativePath = path.join(
   "app.asar.unpacked",
   "node_modules",
   "better-sqlite3",
 );
+const betterSqliteSourceBuildRelativePath = path.join(
+  "build",
+  "Release",
+  "better_sqlite3.node",
+);
+const betterSqlitePrebuildsDirName = "prebuilds";
 const betterSqlitePrunablePaths = [
   "deps",
   "src",
@@ -41,7 +43,7 @@ module.exports = async function verifyPackagedApp(context) {
 
   const resourcesDir = findResourcesDir(appOutDir, platform);
   assertFile(path.join(resourcesDir, "app.asar"), "Packaged app archive");
-  cleanupBetterSqlitePackage(resourcesDir);
+  cleanupBetterSqlitePackage(resourcesDir, platform, arch);
   if (platform === "darwin") {
     const assetsCar = path.join(resourcesDir, "Assets.car");
     if (fs.existsSync(assetsCar)) {
@@ -127,7 +129,6 @@ module.exports = async function verifyPackagedApp(context) {
     path.join(sessionDir, "session-plugin", ".codex-plugin", "plugin.json"),
     "Session plugin",
   );
-  const nativeModule = path.join(resourcesDir, betterSqliteNativeRelativePath);
   const memoryDir = path.join(resourcesDir, "ai-memory");
   const memoryManifest = JSON.parse(
     fs.readFileSync(path.join(memoryDir, "manifest.json"), "utf8"),
@@ -148,25 +149,61 @@ module.exports = async function verifyPackagedApp(context) {
   ) {
     throw new Error("Packaged memory runtime platform or checksum mismatch");
   }
-  assertFile(nativeModule, "better-sqlite3 native module");
-
-  const nativeInfo = inspectNativeModule(nativeModule);
-  if (nativeInfo.platform !== platform) {
-    throw new Error(
-      `Packaged better-sqlite3 native module targets ${formatNativeInfo(nativeInfo)}, ` +
-        `but electron-builder is packaging ${platform}/${arch}. Rebuild native dependencies for the target platform before packaging.`,
-    );
-  }
-
-  if (arch && !nativeArchMatches(nativeInfo, arch)) {
-    throw new Error(
-      `Packaged better-sqlite3 native module targets ${formatNativeInfo(nativeInfo)}, ` +
-        `but electron-builder is packaging ${platform}/${arch}. Run npm run rebuild:sqlite3 on the target platform before packaging.`,
-    );
-  }
+  verifyBetterSqliteNativeModules(resourcesDir, platform, arch);
 };
 
-function cleanupBetterSqlitePackage(resourcesDir) {
+module.exports.betterSqliteInternals = {
+  cleanupBetterSqlitePackage,
+  packagedBetterSqliteBinaries,
+  verifyBetterSqliteNativeModules,
+};
+
+function verifyBetterSqliteNativeModules(resourcesDir, platform, arch) {
+  const packageDir = path.join(resourcesDir, betterSqlitePackageRelativePath);
+  for (const { file, arch: expectedArch } of packagedBetterSqliteBinaries(
+    packageDir,
+    platform,
+    arch,
+  )) {
+    assertFile(file, "better-sqlite3 native module");
+    const nativeInfo = inspectNativeModule(file);
+    if (
+      nativeInfo.platform !== platform ||
+      (expectedArch && !nativeArchMatches(nativeInfo, expectedArch))
+    ) {
+      throw new Error(
+        `Packaged better-sqlite3 native module ${path.relative(packageDir, file)} targets ${formatNativeInfo(nativeInfo)}, ` +
+          `but electron-builder is packaging ${platform}/${expectedArch ?? arch}. ` +
+          "Reinstall dependencies with npm ci so better-sqlite3 ships its Node-API prebuilds, and remove any stale build/Release output before packaging.",
+      );
+    }
+  }
+}
+
+// Returns the binaries better-sqlite3's loader will pick in the packaged app:
+// a source build wins for every arch, otherwise one prebuild per target arch.
+function packagedBetterSqliteBinaries(packageDir, platform, arch) {
+  const sourceBuild = path.join(packageDir, betterSqliteSourceBuildRelativePath);
+  if (fs.existsSync(sourceBuild)) {
+    return [{ arch, file: sourceBuild }];
+  }
+  const archs = betterSqliteTargetArchs(arch);
+  if (!archs) {
+    throw new Error(
+      `Cannot verify better-sqlite3 prebuilds without a target architecture for ${platform}.`,
+    );
+  }
+  return archs.map((targetArch) => ({
+    arch: targetArch,
+    file: path.join(
+      packageDir,
+      betterSqlitePrebuildsDirName,
+      `${platform}-${targetArch}.node`,
+    ),
+  }));
+}
+
+function cleanupBetterSqlitePackage(resourcesDir, platform, arch) {
   const packageDir = path.join(resourcesDir, betterSqlitePackageRelativePath);
   for (const relativePath of betterSqlitePrunablePaths) {
     fs.rmSync(path.join(packageDir, relativePath), {
@@ -174,6 +211,41 @@ function cleanupBetterSqlitePackage(resourcesDir) {
       recursive: true,
     });
   }
+  const prebuildsDir = path.join(packageDir, betterSqlitePrebuildsDirName);
+  if (!fs.existsSync(prebuildsDir)) {
+    return;
+  }
+  for (const entry of fs.readdirSync(prebuildsDir)) {
+    if (!isTargetBetterSqlitePrebuild(entry, platform, arch)) {
+      fs.rmSync(path.join(prebuildsDir, entry), {
+        force: true,
+        recursive: true,
+      });
+    }
+  }
+}
+
+function isTargetBetterSqlitePrebuild(fileName, platform, arch) {
+  const match = /^([a-z0-9]+)-([a-z0-9]+)\.node$/.exec(fileName);
+  if (!match) {
+    return false;
+  }
+  const [, prebuildPlatform, prebuildArch] = match;
+  // The loader picks linuxmusl-<arch> when the process maps musl's loader, so
+  // keep both Linux libc variants for the target arch.
+  const platforms = platform === "linux" ? ["linux", "linuxmusl"] : [platform];
+  const archs = betterSqliteTargetArchs(arch);
+  return (
+    platforms.includes(prebuildPlatform) &&
+    (!archs || archs.includes(prebuildArch))
+  );
+}
+
+function betterSqliteTargetArchs(arch) {
+  if (!arch) {
+    return undefined;
+  }
+  return arch === "universal" ? ["x64", "arm64"] : [arch];
 }
 
 function findResourcesDir(appOutDir, platform) {

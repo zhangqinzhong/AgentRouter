@@ -87,7 +87,7 @@ function startupErrorMessage(detail: string): string {
     return [
       "The bundled SQLite native module could not be loaded.",
       "",
-      "This usually means the Windows package was built with a missing or incompatible better-sqlite3 binary. Rebuild the app with npm run rebuild:sqlite3 before packaging, or build the Windows artifact on a Windows x64 runner.",
+      "The installed app is missing a better-sqlite3 binary for this platform or the binary is damaged. Reinstall AgentRouter from the latest release for this system.",
       "",
       detail
     ].join("\n");

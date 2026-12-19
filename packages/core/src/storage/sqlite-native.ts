@@ -1,4 +1,3 @@
-import { createRequire } from "node:module";
 import DatabaseConstructor, { type Database as BetterSqliteDatabase } from "better-sqlite3";
 
 export type {
@@ -12,29 +11,14 @@ export type BetterSqliteDatabaseOptions = {
   timeout?: number;
 };
 
-const requireFromHere = createRequire(__filename);
-let resolvedNativeBinding: string | undefined;
-let nativeBindingResolved = false;
-
+// better-sqlite3 13 is a Node-API addon. Its own loader picks a deliberate
+// source build (build/Release) first and otherwise the packaged
+// prebuilds/<platform>-<arch>.node, which load unchanged under Node.js and every
+// Electron ABI. The package `exports` map no longer exposes build/ paths, so
+// the binding is not resolved here.
 export function createBetterSqliteDatabase(
   filename: string,
   options: BetterSqliteDatabaseOptions = {}
 ): BetterSqliteDatabase {
-  const nativeBinding = resolveBetterSqliteNativeBinding();
-  return nativeBinding
-    ? new DatabaseConstructor(filename, { ...options, nativeBinding })
-    : new DatabaseConstructor(filename, options);
-}
-
-function resolveBetterSqliteNativeBinding(): string | undefined {
-  if (nativeBindingResolved) {
-    return resolvedNativeBinding;
-  }
-  nativeBindingResolved = true;
-  try {
-    resolvedNativeBinding = requireFromHere.resolve("better-sqlite3/build/Release/better_sqlite3.node");
-  } catch {
-    resolvedNativeBinding = undefined;
-  }
-  return resolvedNativeBinding;
+  return new DatabaseConstructor(filename, options);
 }
