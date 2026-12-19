@@ -352,15 +352,18 @@ pub fn run(q: Value) -> Result<Value> {
         }
         "resume-targets" => {
             let meta = session(&store, &q)?;
+            // 目标按会话所在的 location 判:子代理不单独恢复,非默认 Codex 目录要带 CODEX_HOME
+            let adapters = adapters::create_adapters_for(&store);
             Ok(
-                json!({"targets":agentrouter_session_core::services::terminal::resume_targets(&meta).iter().map(|t|match t {agentrouter_session_core::services::terminal::ResumeTarget::App(app)=>json!({"id":app.id(),"name":app.display_name()}),_=>json!({"id":"ssh","name":"SSH"})}).collect::<Vec<_>>()}),
+                json!({"targets":agentrouter_session_core::services::terminal::resume_targets(&adapters, &meta).iter().map(|t|match t {agentrouter_session_core::services::terminal::ResumeTarget::App(app)=>json!({"id":app.id(),"name":app.display_name()}),_=>json!({"id":"ssh","name":"SSH"})}).collect::<Vec<_>>()}),
             )
         }
         "resume" => {
             use agentrouter_session_core::services::terminal::{self, ResumeTarget};
             let meta = session(&store, &q)?;
             let id = str_arg(&q, "target")?;
-            let target = terminal::resume_targets(&meta)
+            let adapters = adapters::create_adapters_for(&store);
+            let target = terminal::resume_targets(&adapters, &meta)
                 .into_iter()
                 .find(|t| match t {
                     ResumeTarget::App(a) => a.id() == id,
@@ -372,7 +375,7 @@ pub fn run(q: Value) -> Result<Value> {
                     terminal::ssh_resume_command(&meta).context("Remote resume unavailable")?;
                 return Ok(json!({"ok":true,"command":command,"mode":"copy"}));
             }
-            let r = terminal::resume_target(&meta, target);
+            let r = terminal::resume_target(&adapters, &meta, target);
             Ok(json!({"ok":r.ok,"command":r.command,"error":r.error,"mode":"opened"}))
         }
         "cleanup" => {

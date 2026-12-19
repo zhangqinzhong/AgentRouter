@@ -235,7 +235,10 @@ CREATE TABLE IF NOT EXISTS claimed_sessions (
 ///       Qoder、Kimi)作为子会话入库、标 spawned,`<git-context>` 不进标题;旧版监听当顶层会话收进来
 ///       的 Workflow 转录(sidechain 行被滤掉、零消息)文件没变、引用也没变,靠这轮重解析写对。
 /// "ar-17" = Claude AI 标题及分支标题继承修正、MiMo 独立解析器的导入记录与子代理分离。
-pub const FTS_FORMAT: &str = "ar-17";
+/// "ar-18" = Claude Code / Qoder 人说的话开头垫着的 `<system-reminder>`(Claude 桌面端的 "Linked
+///       sessions now…")切下来单独一条 Meta,提问不再跟着成 Meta;`[Request interrupted by user…]`
+///       归注入内容(Wake 0.10.4 的 684235c / 15de74d),老行靠这轮重解析写对。
+pub const FTS_FORMAT: &str = "ar-18";
 
 /// 正文里中日韩字符的两字组索引(issue #79):trigram 对两个字的词 MATCH 不出东西,而中文最常搜的
 /// 恰恰是两字词。只收有两个以上相连中日韩字符的行,文本是 `cjk_bigrams` 切好、空格隔开的两字组,

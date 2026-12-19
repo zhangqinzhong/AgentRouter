@@ -57,9 +57,35 @@ Reviewed Wake 0.10.2 (`3aabdc1d5ff903b4ef4de4e7fc21cfb39b52484c`), and adapted:
   system-session filtering. AgentRouter retains `AgentId::Mimo`, legacy database
   schemas and the `MIMO_HOME`/`MIMO_DB` roots alongside official MiMo discovery.
 
-The parsing format is `ar-17`, triggering one derived-index reparse; CJK indexing
-has its own version and transactionally follows message updates and deletions.
-No upstream application or database dependency is introduced.
+CJK indexing has its own version and transactionally follows message updates and
+deletions. No upstream application or database dependency is introduced.
+
+## December 2026 upstream backports
+
+Reviewed Wake 0.10.5 (`e978dde19dc9bd8807ee212c9d5ed55f4d3b73b7`), and adapted:
+
+- `684235c` (0.10.4): a leading `<system-reminder>` status note in front of a
+  person's message (the Claude desktop app's Code tab, Qoder) is split into its
+  own Meta message; the question stays text, searchable and usable as a title.
+  Only rows written by a person (`turnOrigin` / `origin.kind` absent or `human`)
+  are split. The transcript-view Meta card and CodeBuddy changes are not ported.
+- `15de74d` (0.10.4): `[Request interrupted by user…]` lines are injected content.
+- `568016a` (0.10.5): the copy fallback for other apps' SQLite databases uses a
+  new per-process folder created with mode 0700 and never reuses an existing one.
+  AgentRouter names it `agentrouter-<tag>-<pid>-<n>`.
+- `70bc03d` (0.10.3): PowerShell quoting doubles the curly single quotes as well;
+  Codex sessions from a Codex folder other than `~/.codex` resume with that
+  folder's `CODEX_HOME` (`AgentAdapter::resume_env`), in POSIX, Command Prompt and
+  PowerShell forms, and are not offered to Claude Desktop or Codex Desktop.
+  `resume_targets` / `resume_target` take the adapter roster and skip subagent
+  transcripts. AgentRouter keeps PowerShell construction in the
+  platform-independent `services/terminal/powershell.rs` so it is tested on every
+  platform, like `cmd.rs`. Managed profile Codex homes
+  (`profiles/<p>/codex`) get the same `CODEX_HOME`; the resume does not run the
+  profile launcher's extra environment or middleware.
+
+The parsing format is `ar-18` (`ar-17` was the November backport), triggering one
+derived-index reparse.
 
 The opt-in `upstream_real_data` test accepts only an explicitly supplied disposable
 snapshot path containing `upstream-audit`; it is ignored in ordinary test runs.

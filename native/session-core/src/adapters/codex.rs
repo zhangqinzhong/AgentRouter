@@ -220,6 +220,19 @@ fn is_rollout_store(dir: &Path) -> bool {
             .unwrap_or(false)
 }
 
+/// 恢复会话要设的 CODEX_HOME(Wake #83):`codex resume <id>` 只在 CODEX_HOME 里找会话,用的也是
+/// 那里的登录与配置。本实例确认过的 home 就是 Codex 的默认目录时不设,命令保持原样;只选了
+/// sessions 目录、裸 rollout 拷贝的 location 没有 home,也不设(没有哪个 CODEX_HOME 装着它)。
+/// 不是 UTF-8 的路径也不设:Codex 用 std::env::var 读 CODEX_HOME,本来就认不了。
+/// AgentRouter 托管档案的 Codex 目录(`profiles/<p>/codex`)同样走这里:命令行能找到会话、
+/// 用档案目录里的配置,但不经档案启动器另设的环境与中间层
+fn codex_home_env(home: Option<&Path>, default: Option<&Path>) -> Vec<super::EnvVar> {
+    home.filter(|home| Some(*home) != default)
+        .and_then(Path::to_str)
+        .map(|home| vec![("CODEX_HOME", home.to_string())])
+        .unwrap_or_default()
+}
+
 /// 各家归一化的 codex 实现(mod.rs 静态分派,**不依赖 roster 在场**):
 /// 直选数据目录且父目录呈 home 形态 → 存父目录,state DB 与两个数据根全部
 /// 找回。"数据目录"认两种证据:内容形态(rollout 存储),或目录名本身就是
@@ -1390,6 +1403,13 @@ impl AgentAdapter for CodexAdapter {
         Some(self.session_paths(meta))
     }
 
+    fn resume_env(&self) -> Vec<super::EnvVar> {
+        // Codex 只按 CODEX_HOME 找会话与配置,没设就是 `~/.codex`。默认目录按**真实**家目录算
+        // (与 Codex 自己的 find_codex_home 同一个),不走认 AR_SESSION_HOME 的 super::home_dir()
+        let default = dirs::home_dir().map(|h| h.join(".codex"));
+        codex_home_env(self.home.as_deref(), default.as_deref())
+    }
+
     fn memory_sources(&self) -> Vec<MemorySource> {
         // memories/ 与 memories_1.sqlite(agent 记的)、AGENTS.md 与 rules/*.rules(用户
         // 写的指令)都是 CODEX_HOME 直属;只选了 sessions 目录或裸 rollout 拷贝的自定义
@@ -1492,6 +1512,81 @@ impl AgentAdapter for CodexAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Wake #83:只有确认过的 home、又不是 Codex 默认目录的,恢复时才设 CODEX_HOME
+    #[test]
+    fn codex_home_env_only_for_homes_other_than_the_default() {
+        let default = Path::new("/Users/me/.codex");
+        assert_eq!(
+            codex_home_env(Some(Path::new("/Users/me/.codex-api")), Some(default)),
+            vec![("CODEX_HOME", "/Users/me/.codex-api".to_string())]
+        );
+        assert_eq!(
+            codex_home_env(
+                Some(Path::new("/Users/me/.agentrouter/profiles/work/codex")),
+                Some(default)
+            ),
+            vec![(
+                "CODEX_HOME",
+                "/Users/me/.agentrouter/profiles/work/codex".to_string()
+            )]
+        );
+        assert!(codex_home_env(Some(Path::new("/Users/me/.codex/")), Some(default)).is_empty());
+        assert!(codex_home_env(None, Some(default)).is_empty());
+    }
+
+    /// 自定义根:CODEX_HOME 形态的目录带上它,只选了 sessions 目录的没有 home、不设
+    #[test]
+    fn custom_codex_roots_report_their_home_for_resume() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("codex-api");
+        std::fs::create_dir_all(home.join("sessions")).unwrap();
+        let adapter = CodexAdapter::new().with_custom_root(home.clone());
+        assert_eq!(
+            adapter.resume_env(),
+            vec![("CODEX_HOME", home.to_string_lossy().to_string())]
+        );
+        let sessions_only = CodexAdapter::new().with_custom_root(home.join("sessions"));
+        assert!(sessions_only.resume_env().is_empty());
+
+        // roster 里按会话的胜出文件找实例:自定义根的会话带它的 CODEX_HOME,远程会话不带
+        let roster: Vec<Box<dyn AgentAdapter>> = vec![Box::new(CodexAdapter::new()), adapter];
+        let mut meta = SessionMeta {
+            key: "codex:abc-123".into(),
+            id: "abc-123".into(),
+            host: String::new(),
+            agent: AgentId::Codex,
+            title: String::new(),
+            project_path: String::new(),
+            project_name: String::new(),
+            file_path: home
+                .join("sessions/2026/12/01/rollout-2026-12-01T00-00-00-abc-123.jsonl")
+                .to_string_lossy()
+                .to_string(),
+            created_at: 0,
+            updated_at: 0,
+            message_count: 0,
+            size_bytes: 0,
+            git_branch: None,
+            model: None,
+            tokens_used: None,
+            archived: false,
+            source: None,
+            spawned: false,
+            favorite: false,
+            pinned: false,
+        };
+        assert_eq!(
+            super::super::resume_env(&roster, &meta),
+            vec![("CODEX_HOME", home.to_string_lossy().to_string())]
+        );
+        let remote: Vec<Box<dyn AgentAdapter>> = vec![Box::new(super::super::remote::RemoteAdapter::new(
+            CodexAdapter::new().with_custom_root(home.clone()),
+            "devbox",
+        ))];
+        meta.host = "devbox".into();
+        assert!(super::super::resume_env(&remote, &meta).is_empty());
+    }
 
     #[test]
     fn raw_review_json_is_formatted_instead_of_exposed() {

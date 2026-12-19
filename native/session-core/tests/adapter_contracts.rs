@@ -984,6 +984,72 @@ fn claude_branches_fold_the_copied_history_and_nest_under_the_original() {
     assert_eq!(adapter.parent_links(), Some(Vec::new()));
 }
 
+/// Claude 桌面端在人说的话前面垫一段状态(`<system-reminder>` 的 "Linked sessions now…"),不管自成
+/// 一块还是和话写在同一个字符串里、有没有来源标记,都切下来单独一条 Meta,话照常是正文、进搜索、
+/// 当标题;isMeta 的行与桌面端自己合成的消息(来源 host_synthetic / sdk)开头也垫着它,整条照旧
+/// 是 Meta、不切;用户按停时补写的 `[Request interrupted by user]` 不是提问。Qoder 是同一种行格式、
+/// 同一个切法(Wake 0.10.4 的 684235c / 15de74d)
+#[test]
+fn desktop_status_does_not_hide_the_question() {
+    setup();
+    let projects = fixture("claude-desktop/projects");
+    let path =
+        projects.join("-Users-tester-Github-wakefx/77777777-aaaa-bbbb-cccc-000000000007.jsonl");
+    use MessageKind::{Meta, Text};
+    let expected = [
+        (Role::User, Meta),
+        (Role::User, Text),
+        (Role::Assistant, Text),
+        (Role::User, Meta),
+        (Role::User, Text),
+        (Role::Assistant, Text),
+        (Role::User, Meta), // isMeta:整条一条
+        (Role::User, Meta), // 只有状态
+        (Role::User, Meta), // 桌面端合成(host_synthetic):整条一条
+        (Role::User, Meta), // 桌面端合成(sdk):整条一条
+        (Role::User, Meta), // 图片在前:扫描(不解码)与详情(解码)一样切
+        (Role::User, Text),
+        (Role::User, Meta), // 用户按停时补写的 `[Request interrupted by user]`
+    ];
+    for adapter in [
+        ClaudeAdapter::new().with_custom_root(projects.clone()),
+        QoderAdapter::new().with_custom_root(projects.clone()),
+    ] {
+        let r = adapter.file_ref(&path).unwrap();
+        let t = adapter.parse_transcript(&r).unwrap();
+        assert_seq_contract(adapter.as_ref(), &r);
+        assert_eq!(roles_kinds(&t.mainline), expected, "{:?}", r.agent);
+        assert!(t.mainline[0].text.starts_with("<system-reminder>"));
+        assert_eq!(t.mainline[1].text, "看下部署成功没有");
+        assert_eq!(t.mainline[4].text, "下一步做什么");
+        assert!(t.mainline[8].text.contains("Background (from the session"));
+        assert_eq!(t.mainline[11].text, "截图里这个按钮对吗");
+    }
+
+    let claude = ClaudeAdapter::new().with_custom_root(projects);
+    let s = claude
+        .parse_session(&claude.file_ref(&path).unwrap())
+        .unwrap();
+    assert_eq!(s.meta.title, "看下部署成功没有");
+    assert_eq!(s.meta.message_count, 5);
+    let indexed: String = s
+        .units
+        .iter()
+        .map(|u| u.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(indexed.contains("看下部署成功没有"));
+    assert!(indexed.contains("下一步做什么"));
+    for hidden in [
+        "Linked sessions",
+        "Background (from the session",
+        "side-sessions-event",
+        "Request interrupted",
+    ] {
+        assert!(!indexed.contains(hidden), "{hidden} 不进搜索");
+    }
+}
+
 /// Claude Code 2.1 起命令行自己给会话起名(`ai-title`,#74):没有 custom-title 时它就是标题,
 /// 不算未知行;分支照抄原件的 AI 标题与 custom-title 一样不用;用户改过的名字照旧压过它
 #[test]
@@ -6487,7 +6553,7 @@ fn openclaw_parse_contract() {
     assert!(t.mainline[3].text.contains("useEffect 泄漏"));
 
     // OpenClaw 没有 resume 形制:详情页不该给任何 Open In 目标
-    assert!(agentrouter_session_core::services::terminal::resume_targets(&s.meta).is_empty());
+    assert!(agentrouter_session_core::services::terminal::resume_targets(&[], &s.meta).is_empty());
 
     // 自定义 location:状态目录、agents 目录都整形到 agents 层
     let state = env
@@ -7504,7 +7570,7 @@ fn workbuddy_is_a_codebuddy_twin() {
     assert_eq!(meta.key, "workbuddy:cb000001-aaaa-bbbb-cccc-000000000001");
     assert_eq!(meta.title, "QR effect cleanup");
     assert!(
-        agentrouter_session_core::services::terminal::resume_targets(&meta).is_empty(),
+        agentrouter_session_core::services::terminal::resume_targets(std::slice::from_ref(&rooted), &meta).is_empty(),
         "没有 CLI 的 agent 不画 Open In"
     );
 }

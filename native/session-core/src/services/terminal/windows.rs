@@ -10,7 +10,9 @@
 //! 宿主)。展示/剪贴板形态同为 PowerShell 方言:现代 Windows 的默认 shell,
 //! pwsh / Windows PowerShell / wt 默认 profile 粘贴均可跑。
 
+use super::powershell::{ps_call, ps_line};
 use super::{resolve_cli, resolve_clis, spawn_and_reap, ResumeOutcome};
+use crate::adapters::EnvVar;
 use crate::models::{AgentId, SessionMeta};
 use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
@@ -133,29 +135,8 @@ pub(super) fn probe_clis(missing: &[&str]) -> HashMap<String, String> {
     found
 }
 
-/// PowerShell 单引号字面量:唯一转义是 ' → ''。`$`、反引号、反斜杠全是
-/// 普通字符,且命令行经 CreateProcessW 以 UTF-16 直达,无 codepage 折损
-fn ps_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
-}
-
-/// PowerShell 方言:`Set-Location -LiteralPath 'dir' -ErrorAction Stop;
-/// & 'cli' 'args…'`。-LiteralPath 防路径里的 `[ ]` 被当通配符;
-/// **-ErrorAction Stop 不可省**:Windows PowerShell 5.1 不认 `&&`,而
-/// Set-Location 默认是 non-terminating error,裸 `;` 会在 cd 失败后照样
-/// 起 agent——落进错误的工作目录且 AgentRouter 已报成功(dsh 的 workspace 完全
-/// 由启动目录决定,后果尤重)。加了它才与 POSIX 的 `cd X && cmd`、
-/// cmd 宿主的 `cd /d X && …` 同为失败即止(2026-08-25 review)。
-fn ps_line(cli: &str, args: &[String], cwd: Option<&str>) -> String {
-    let core = ps_call(cli, args);
-    match cwd {
-        Some(dir) => format!(
-            "Set-Location -LiteralPath {} -ErrorAction Stop; {core}",
-            ps_quote(dir)
-        ),
-        None => core,
-    }
-}
+// PowerShell 的引号规则与命令拼装(ps_quote / ps_line / ps_call)在 powershell.rs,
+// 与 cmd.rs 同样不依赖 Win32,各平台都测得到
 
 /// 展示/剪贴板/启动共用的那一条命令,**按用户实际选的宿主取方言**。
 /// 三端共有的契约是 ResumeOutcome.command 即真正跑的那条(workbench 的
@@ -168,23 +149,12 @@ pub(super) fn compose_command(
     cli: &str,
     args: &[String],
     cwd: Option<&str>,
+    env: &[EnvVar],
 ) -> anyhow::Result<String> {
     match term {
-        TerminalApp::Cmd => super::cmd::command_line(cli, args, cwd),
-        _ => Ok(ps_line(cli, args, cwd)),
+        TerminalApp::Cmd => super::cmd::command_line(cli, args, cwd, env),
+        _ => Ok(ps_line(cli, args, cwd, env)),
     }
-}
-
-/// 纯调用段(无 cd、无分号):`& 'cli' 'args…'`。wt 宿主用它配合 `-d`
-/// 传工作目录——wt 对命令行做无视引号的 `;` 分面板切分,脚本里带分号
-/// 必被腰斩,cd 只能交给 wt 自己的 -d。
-fn ps_call(cli: &str, args: &[String]) -> String {
-    let mut core = format!("& {}", ps_quote(cli));
-    for a in args {
-        core.push(' ');
-        core.push_str(&ps_quote(a));
-    }
-    core
 }
 
 /// wt 命令行的 `;` 转义(wt 文档规定 `\;`;引号不豁免,对 option 值同样
@@ -200,7 +170,11 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 /// Windows 无深链类恢复目标(Kooky 仅 macOS),全部走 shell 命令
-pub(super) fn deep_link_resume(_meta: &SessionMeta, _term: TerminalApp) -> Option<ResumeOutcome> {
+pub(super) fn deep_link_resume(
+    _meta: &SessionMeta,
+    _term: TerminalApp,
+    _env: &[EnvVar],
+) -> Option<ResumeOutcome> {
     None
 }
 
@@ -223,7 +197,7 @@ pub fn installed_terminals() -> &'static [TerminalApp] {
 /// 只是宿主、内部还要装一个 PowerShell 会话——两个 PowerShell 都不在 PATH
 /// 时它们同样起不来,得跟着藏掉(macOS 用同一个钩子藏 Kooky)。否则用户点
 /// 下去只能拿到 "PowerShell not found" 加一条自己没有 shell 去跑的命令
-pub fn terminals_for(_agent: AgentId) -> Vec<TerminalApp> {
+pub fn terminals_for(_agent: AgentId, _env: &[EnvVar]) -> Vec<TerminalApp> {
     // 这里挂在每个会话行的 render 上,不能调 powershell_bin:
     // CLI miss 不缓存后,没装 pwsh 的机器会每帧重扫 PATH × PATHEXT。
     // 已安装终端清单本就是启动期快照,用它判断即可;真正点击
@@ -259,6 +233,7 @@ pub(super) fn launch_shell(
     cli: &str,
     args: &[String],
     cwd: Option<&str>,
+    env: &[EnvVar],
     command: &str,
 ) -> anyhow::Result<()> {
     let bin = term.id();
@@ -275,14 +250,15 @@ pub(super) fn launch_shell(
             cmd.args(PS_SESSION).arg(command);
         }
         TerminalApp::WindowsTerminal => {
-            // wt 装 PowerShell 会话。工作目录走 wt 自己的 -d,脚本只剩纯调用
-            // 段(见 ps_call);所有透传参数过 wt_escape——wt 的 `;` 切分
-            // 无视引号,不转义的分号会把命令行腰斩成两个面板
+            // wt 装 PowerShell 会话。工作目录走 wt 自己的 -d,脚本只剩调用段
+            // (见 ps_call;要设环境变量时前面多一句赋值);所有透传参数过 wt_escape
+            // ——wt 的 `;` 切分无视引号,不转义的分号会把命令行腰斩成两个面板
             if let Some(dir) = cwd {
                 cmd.args(["-d", &wt_escape(dir)]);
             }
             cmd.arg(wt_escape(&powershell_bin()?));
-            cmd.args(PS_SESSION).arg(wt_escape(&ps_call(cli, args)));
+            cmd.args(PS_SESSION)
+                .arg(wt_escape(&ps_call(cli, args, env)));
         }
         TerminalApp::Alacritty | TerminalApp::WezTerm => {
             // 第三方宿主装 PowerShell 会话:脚本全单引号、无内层双引号,经
@@ -474,9 +450,11 @@ mod tests {
     #[test]
     fn cmd_rejects_unsafe_input_before_clipboard_fallback() {
         for value in [r#"x" & echo BREAKOUT_MARKER & rem"#, "%COMSPEC%"] {
-            assert!(compose_command(TerminalApp::Cmd, "claude", &[value.into()], None).is_err());
-            assert!(compose_command(TerminalApp::Cmd, value, &[], None).is_err());
-            assert!(compose_command(TerminalApp::Cmd, "claude", &[], Some(value)).is_err());
+            assert!(
+                compose_command(TerminalApp::Cmd, "claude", &[value.into()], None, &[]).is_err()
+            );
+            assert!(compose_command(TerminalApp::Cmd, value, &[], None, &[]).is_err());
+            assert!(compose_command(TerminalApp::Cmd, "claude", &[], Some(value), &[]).is_err());
         }
     }
 
@@ -488,9 +466,29 @@ mod tests {
                 r"C:\Tools\agent.cmd",
                 &["--resume".into(), "abc-123".into()],
                 Some(r"D:\O'Brien\100%"),
+                &[],
             )
             .unwrap(),
             r"Set-Location -LiteralPath 'D:\O''Brien\100%' -ErrorAction Stop; & 'C:\Tools\agent.cmd' '--resume' 'abc-123'"
         );
+    }
+
+    /// 弯引号也是 PowerShell 的单引号(Wake 0.10.3),宿主分派后同样写两遍
+    #[test]
+    fn powershell_hosts_double_curly_single_quotes() {
+        for term in [TerminalApp::Pwsh, TerminalApp::WindowsPowershell] {
+            assert_eq!(
+                compose_command(
+                    term,
+                    "codex",
+                    &["resume".into(), "abc-123".into()],
+                    Some("D:\\O\u{2019}Brien"),
+                    &[("CODEX_HOME", r"C:\Users\me\.codex-api".into())],
+                )
+                .unwrap(),
+                "Set-Location -LiteralPath 'D:\\O\u{2019}\u{2019}Brien' -ErrorAction Stop; \
+                 $env:CODEX_HOME = 'C:\\Users\\me\\.codex-api'; & 'codex' 'resume' 'abc-123'"
+            );
+        }
     }
 }

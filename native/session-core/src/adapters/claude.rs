@@ -718,14 +718,18 @@ fn parse_claude_jsonl(
                 _ => {}
             }
 
-            let ParsedContent { text, images } = parsed_message;
+            let is_meta = row.get("isMeta").and_then(|v| v.as_bool()) == Some(true);
+            let is_compact = row.get("isCompactSummary").and_then(|v| v.as_bool()) == Some(true);
+            // 桌面端垫在人说的话前面的状态("Linked sessions now…"):单独一条 Meta,话照常判
+            let ParsedContent { text, images } = if is_meta || is_compact || !from_human(&row) {
+                parsed_message
+            } else {
+                push_leading_context(parsed_message, ts, &mut messages)
+            };
             if text.is_empty() && images.is_empty() {
                 let _ = had_tool_result;
                 continue;
             }
-
-            let is_meta = row.get("isMeta").and_then(|v| v.as_bool()) == Some(true);
-            let is_compact = row.get("isCompactSummary").and_then(|v| v.as_bool()) == Some(true);
             let kind = if is_compact {
                 MessageKind::CompactSummary
             } else if is_meta || is_injected_user_content(&text) {
