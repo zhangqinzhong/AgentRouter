@@ -69,20 +69,37 @@ export function mergeAccountSnapshots(providers: GatewayProviderConfig[], gatewa
     gateway.some(s => s.provider === provider.name && s.meters.length > 0 && !s.credentialId)
   )))];
 }
-let lastSnapshots: ProviderAccountSnapshot[] = [];
+// The collector's hashed login identity (Codex `account_key`) stays in core; it
+// decides whether a failed refresh may keep showing the previous meters.
+type SavedSnapshot = { snapshot: ProviderAccountSnapshot; accountKey?: string };
+function localAccountKey(raw: unknown, source: string | undefined): string | undefined {
+  const key = source ? record(record(raw)[source]).account_key : undefined;
+  return typeof key === 'string' && key ? key : undefined;
+}
+export function savedLocalSnapshots(raw: unknown): SavedSnapshot[] {
+  return localQuotaSnapshots(raw).map(snapshot => ({ snapshot, accountKey: localAccountKey(raw, snapshot.localSource) }));
+}
+// A failed refresh keeps the previous meters only for the same login: after an
+// account switch the new account's error is shown, never the old account's windows.
+export function retainSavedMeters(previous: SavedSnapshot[], next: SavedSnapshot[]): SavedSnapshot[] {
+  return next.map(entry => {
+    const { snapshot: row, accountKey } = entry;
+    const saved = previous.find(s => s.snapshot.localSource === row.localSource);
+    return row.status === 'error' && !row.meters.length && saved && saved.accountKey === accountKey
+      ? { accountKey, snapshot: { ...row, meters: saved.snapshot.meters, updatedAt: saved.snapshot.updatedAt } } : entry;
+  });
+}
+let lastSnapshots: SavedSnapshot[] = [];
 export async function getLocalAccountSnapshots(source?: string, forceRefresh = false): Promise<ProviderAccountSnapshot[]> {
   if (source && !brands[source]) throw new Error('Unknown local account');
   try {
     const data = await queryLocalCollector('/functions/tokentracker-usage-limits', { ...(source ? {provider:source}:{}), ...(forceRefresh ? {refresh:'1'}:{}) });
-    const next = localQuotaSnapshots(data).map(row => {
-      const previous = lastSnapshots.find(s=>s.localSource===row.localSource);
-      return row.status==='error' && !row.meters.length && previous ? {...row, meters:previous.meters,updatedAt:previous.updatedAt} : row;
-    });
-    lastSnapshots = source ? [...lastSnapshots.filter(s=>s.localSource!==source),...next] : next;
-    return next;
+    const next = retainSavedMeters(lastSnapshots, savedLocalSnapshots(data));
+    lastSnapshots = source ? [...lastSnapshots.filter(s=>s.snapshot.localSource!==source),...next] : next;
+    return next.map(s => s.snapshot);
   } catch (error) {
-    const saved = lastSnapshots.filter(s=>!source || s.localSource===source);
+    const saved = lastSnapshots.filter(s=>!source || s.snapshot.localSource===source);
     if (!saved.length) throw error;
-    return saved.map(s=>({...s,status:'error',message:'Quota refresh failed. Showing saved data.'}));
+    return saved.map(({ snapshot: s })=>({...s,status:'error',message:'Quota refresh failed. Showing saved data.'}));
   }
 }

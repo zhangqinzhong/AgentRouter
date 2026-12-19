@@ -168,3 +168,31 @@ curated keys only contained in the id, so reseller rates such as
 GetUserStatus estimates no longer fill the other model family's windows, since
 AgentRouter labels primary/secondary as Claude and tertiary/quaternary as
 Gemini.
+
+December 2026 targeted backports, reviewed against upstream v1.5.62:
+- `0a01bda9` (#1121, v1.5.50): Antigravity native `ModelUsageStats` mapping.
+  Field 1 is a model enum and is no longer billed as input; field 9 is
+  thinking and field 10 visible output; field 4 cache writes are billed; field
+  11 response ids bill a copied turn once. `lib/antigravity-usage.js` and
+  `lib/antigravity-native.js` are copied unchanged from that commit. A
+  `conversations/<id>.db` without a brain transcript (agy CLI) is billed from
+  the database. AgentRouter keeps its single-pass incremental parser instead of
+  upstream's per-file contribution ledger: a cascade first billed from its
+  database stays on it after a transcript appears, a transcript-billed cascade
+  never falls back to its database, and database generations missing from a
+  transcript are not supplemented. Instead of extractor revision 3's per-file
+  reconciliation, `rebuild-antigravity.cjs` re-parses all Antigravity sessions
+  once and replaces only Antigravity aggregates, and only when every previously
+  parsed session is still present; otherwise counted history stays in place.
+  Like upstream's `dbReadOk` guard, a session counted from its database is
+  never rebuilt from text estimates: a missing or unreadable database aborts
+  the rebuild before any queue or cursor changes, and it is retried next sync.
+  The Antigravity Sessions browser, resume command and `status` changes are not
+  included (AgentRouter's session browser has no Antigravity source).
+- `372168df` (v1.5.46): the Codex quota disk cache and the two-minute aggregate
+  are bound to `account_key`, a 24-hex hash of the ChatGPT account id. A cache
+  without the current key is never served. Applied to AgentRouter's own Codex
+  cache functions; Codex does not use the shared `limits-cache.js` adapter here.
+  The Electron quota card (`providers/local-account-snapshots.ts`) keeps the
+  last meters after a failed refresh only for the same `account_key`, matching
+  the tray's account-switch rule.

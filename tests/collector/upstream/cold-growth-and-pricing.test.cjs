@@ -77,11 +77,12 @@ test("Antigravity usage metadata bills cached, text, and reasoning tokens", () =
   const info = extractAntigravityGenInfo(protoBytes(1, inner));
   assert.equal(info.model, "gemini-test");
   assert.equal(info.hasUsageMetadata, true);
-  assert.equal(info.uncachedInput, 30);
+  // Field 1 is a model enum, field 9 thinking and field 10 visible output (#1121).
+  assert.equal(info.uncachedInput, 20);
   assert.equal(info.cachedInput, 7);
   assert.equal(info.outputTokens, 15);
-  assert.equal(info.textOutput, 4);
-  assert.equal(info.reasoningOutput, 11);
+  assert.equal(info.textOutput, 11);
+  assert.equal(info.reasoningOutput, 4);
   assert.equal(extractAntigravityGenInfo(Buffer.from([0xff])), null);
 });
 

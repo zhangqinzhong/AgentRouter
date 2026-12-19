@@ -92,6 +92,8 @@ async function collectAdditionalSources({home,cursors,queuePath,projectQueuePath
  });
  await runOptional(results,'antigravity',async()=>{
   const files=await rollout.listAntigravityTranscripts(path.join(home,'.gemini'));
+  // A failed one-time rebuild keeps history and is retried on the next sync.
+  if(files.length)await require('./rebuild-antigravity.cjs').rebuildAntigravity({cursors,files,queuePath,projectQueuePath}).catch((error)=>{if(!process.env.NODE_TEST_CONTEXT)console.warn('[Local antigravity rebuild skipped]',error?.message||error);});
   return files.length?rollout.parseAntigravityIncremental({sessionFiles:files,cursors,queuePath,projectQueuePath,onProgress:simpleProgress,source:'antigravity'}):{};
  });
  await runOptional(results,'kiro',async()=>{

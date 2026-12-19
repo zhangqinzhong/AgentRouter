@@ -10,6 +10,7 @@ const crypto = require("node:crypto");
 const { ensureDir, writeJson, chmod600IfPossible } = require("./fs");
 const { physicalJsonlRecords } = require("./jsonl-lines");
 const { readSqliteJsonRows, readSqliteJsonRowsAsync } = require("./sqlite-reader");
+const { extractAntigravityGenInfo, antigravityGenerationIdentity } = require("./antigravity-usage");
 const wsl = require("./wsl-probe");
 const { resolveInstallPaths } = require("./install-resolver");
 const {
@@ -20629,18 +20630,33 @@ function resolveAntigravityBrainDirs(geminiHome) {
   ];
 }
 
+function antigravityTranscriptPathFor(brainDir, sessionId) {
+  return path.join(brainDir, sessionId, ".system_generated", "logs", "transcript.jsonl");
+}
+
 async function listAntigravitySessionFiles(brainDir) {
   const out = [];
   if (!brainDir || typeof brainDir !== "string") return out;
   const entries = await safeReadDir(brainDir).catch(() => []);
+  const listed = new Set();
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
-    const logsDir = path.join(brainDir, entry.name, ".system_generated", "logs");
-    const transcriptPath = path.join(logsDir, "transcript.jsonl");
+    const transcriptPath = antigravityTranscriptPathFor(brainDir, entry.name);
     const st = await fs.stat(transcriptPath).catch(() => null);
     if (st && st.isFile()) {
       out.push(transcriptPath);
+      listed.add(entry.name);
     }
+  }
+  // The agy CLI can write conversations/<cascade-id>.db without a brain
+  // transcript. List it under its transcript path so the cascade keeps one
+  // cursor if a transcript appears later (upstream #1121).
+  const databases = await safeReadDir(path.join(path.dirname(brainDir), "conversations")).catch(() => []);
+  for (const entry of databases) {
+    if (!entry.isFile() || !entry.name.endsWith(".db")) continue;
+    const sessionId = entry.name.slice(0, -3);
+    if (!sessionId || listed.has(sessionId) || /[/\\]/.test(sessionId)) continue;
+    out.push(antigravityTranscriptPathFor(brainDir, sessionId));
   }
   out.sort((a, b) => a.localeCompare(b));
   return out;
@@ -20690,10 +20706,63 @@ async function parseAntigravityIncremental({
         ? defaultSource
         : normalizeSourceInput(entry?.source) || defaultSource;
     const st = await fs.stat(filePath).catch(() => null);
-    if (!st || !st.isFile()) continue;
-
     const key = filePath;
     const prev = cursors.files[key] || null;
+    const transcriptExists = Boolean(st && st.isFile());
+    // A cascade first seen without a transcript stays on its native database
+    // ledger, so a transcript exported later cannot bill the same turns again.
+    // A cascade first parsed from a transcript never switches to the database.
+    if (prev?.usageSource === ANTIGRAVITY_NATIVE_USAGE_SOURCE || (!transcriptExists && !prev)) {
+      const dbPath = resolveAntigravityDbPath(filePath);
+      const dbSignature = dbPath ? await statAntigravityDatabase(dbPath) : null;
+      if (dbSignature && (!prev || prev.dbSignature !== dbSignature)) {
+        const projectContext = projectEnabled
+          ? await resolveProjectContextForFile({
+              filePath,
+              projectMetaCache,
+              publicRepoCache,
+              publicRepoResolver,
+              projectState,
+            })
+          : null;
+        const result = await parseAntigravityNativeDatabase({
+          filePath,
+          dbPath,
+          billedGenerations: prev?.billedGenerations,
+          hourlyState,
+          touchedBuckets,
+          source: fileSource,
+          projectState,
+          projectTouchedBuckets,
+          projectRef: projectContext?.projectRef || null,
+          projectKey: projectContext?.projectKey || null,
+        });
+        // A failed read keeps the previous cursor and is retried next sync.
+        if (result) {
+          cursors.files[key] = {
+            usageSource: ANTIGRAVITY_NATIVE_USAGE_SOURCE,
+            dbSignature,
+            billedGenerations: result.billedGenerations,
+            updatedAt: new Date().toISOString(),
+          };
+          eventsAggregated += result.eventsAggregated;
+        }
+      }
+      filesProcessed += 1;
+      if (cb) {
+        cb({
+          index: idx + 1,
+          total: totalFiles,
+          filePath,
+          filesProcessed,
+          eventsAggregated,
+          bucketsQueued: touchedBuckets.size,
+        });
+      }
+      continue;
+    }
+    if (!transcriptExists) continue;
+
     const inode = st.ino || 0;
     const size = Number.isFinite(st.size) ? st.size : 0;
     const mtimeMs = Number.isFinite(st.mtimeMs) ? st.mtimeMs : 0;
@@ -20795,148 +20864,6 @@ async function parseAntigravityIncremental({
   return { filesProcessed, eventsAggregated, bucketsQueued, projectBucketsQueued };
 }
 
-function decodeAntigravityVarint(buf, offset) {
-  if (!Buffer.isBuffer(buf) || !Number.isSafeInteger(offset) || offset < 0) {
-    throw new RangeError("invalid Antigravity protobuf offset");
-  }
-  const start = offset;
-  let res = 0;
-  for (let count = 0; count < 10; count++) {
-    if (offset >= buf.length) throw new RangeError("truncated Antigravity protobuf varint");
-    const b = buf[offset++];
-    if (count === 9 && b > 1) throw new RangeError("Antigravity protobuf varint exceeds 64 bits");
-    res += (b & 0x7f) * 2 ** (count * 7);
-    if (!(b & 0x80)) {
-      if (Number.isSafeInteger(res)) return [res, offset];
-      let exact = 0n;
-      for (let i = start; i < offset; i++) {
-        exact |= BigInt(buf[i] & 0x7f) << BigInt((i - start) * 7);
-      }
-      return [exact, offset];
-    }
-  }
-  throw new RangeError("overlong Antigravity protobuf varint");
-}
-
-function findAntigravityProtoFields(buf) {
-  if (!Buffer.isBuffer(buf)) throw new RangeError("invalid Antigravity protobuf payload");
-  const fields = [];
-  let offset = 0;
-  while (offset < buf.length) {
-    const [tag, next] = decodeAntigravityVarint(buf, offset);
-    if (typeof tag !== "number") throw new RangeError("unsafe Antigravity protobuf field tag");
-    offset = next;
-    const fieldNum = Math.floor(tag / 8);
-    const wireType = tag & 7;
-    if (fieldNum <= 0) throw new RangeError("invalid Antigravity protobuf field number");
-    if (wireType === 0) {
-      const [val, vNext] = decodeAntigravityVarint(buf, offset);
-      offset = vNext;
-      fields.push({ num: fieldNum, val });
-    } else if (wireType === 2) {
-      const [len, lNext] = decodeAntigravityVarint(buf, offset);
-      offset = lNext;
-      if (typeof len !== "number" || len > buf.length - offset) {
-        throw new RangeError("truncated Antigravity protobuf field");
-      }
-      fields.push({ num: fieldNum, val: buf.subarray(offset, offset + len) });
-      offset += len;
-    } else if (wireType === 1) {
-      if (buf.length - offset < 8) throw new RangeError("truncated Antigravity protobuf field");
-      offset += 8;
-    } else if (wireType === 5) {
-      if (buf.length - offset < 4) throw new RangeError("truncated Antigravity protobuf field");
-      offset += 4;
-    } else {
-      throw new RangeError("unsupported Antigravity protobuf wire type");
-    }
-  }
-  return fields;
-}
-
-function extractAntigravityGenInfo(buf) {
-  try {
-    const root = findAntigravityProtoFields(buf);
-    const f1 = root.find((f) => f.num === 1)?.val;
-    if (!f1) return null;
-
-    const inner = findAntigravityProtoFields(f1);
-    let model = null;
-    const f19 = inner.find((f) => f.num === 19)?.val;
-    if (f19) model = Buffer.from(f19).toString("utf8").trim();
-
-    let contextTokens = 0;
-    const f9 = inner.find((f) => f.num === 9)?.val;
-    if (f9) {
-      const f10 = findAntigravityProtoFields(f9).find((f) => f.num === 10)?.val;
-      if (f10) {
-        const tok = findAntigravityProtoFields(f10).find((f) => f.num === 1)?.val;
-        if (Number.isSafeInteger(tok)) contextTokens = tok;
-      }
-    }
-
-    let lastStepIndex = null;
-    for (const f of inner) {
-      if (f.num !== 20 || !f.val) continue;
-      const kv = findAntigravityProtoFields(f.val);
-      const k = kv.find((x) => x.num === 1)?.val;
-      const v = kv.find((x) => x.num === 2)?.val;
-      if (k && Buffer.from(k).toString("utf8") === "last_step_index" && v) {
-        const rawStepIndex = Buffer.from(v).toString("utf8").trim();
-        if (/^\d+$/.test(rawStepIndex)) {
-          const parsed = Number(rawStepIndex);
-          if (Number.isSafeInteger(parsed)) lastStepIndex = parsed;
-        }
-      }
-    }
-
-    let uncachedInput;
-    let cachedInput;
-    let outputTokens;
-    let textOutput;
-    let reasoningOutput;
-    let hasUsageMetadata = false;
-    const f4 = inner.find((f) => f.num === 4)?.val;
-    if (f4) {
-      // Field 4 is Antigravity's per-turn usage: system prefix, prompt, output
-      // checksum, cached prompt, text output, and reasoning output.
-      const f4fields = findAntigravityProtoFields(f4);
-      const sTok = f4fields.find((f) => f.num === 1)?.val;
-      const pTok = f4fields.find((f) => f.num === 2)?.val;
-      const cTok = f4fields.find((f) => f.num === 5)?.val;
-      const oTok = f4fields.find((f) => f.num === 3)?.val;
-      const tTok = f4fields.find((f) => f.num === 9)?.val;
-      const rTok = f4fields.find((f) => f.num === 10)?.val;
-      if (
-        Number.isSafeInteger(sTok) ||
-        Number.isSafeInteger(pTok) ||
-        Number.isSafeInteger(cTok) ||
-        Number.isSafeInteger(oTok) ||
-        Number.isSafeInteger(tTok) ||
-        Number.isSafeInteger(rTok)
-      ) {
-        hasUsageMetadata = true;
-        uncachedInput = (Number.isSafeInteger(sTok) ? sTok : 0) + (Number.isSafeInteger(pTok) ? pTok : 0);
-        cachedInput = Number.isSafeInteger(cTok) ? cTok : 0;
-        outputTokens = Number.isSafeInteger(oTok) ? oTok : 0;
-        textOutput = Number.isSafeInteger(tTok) ? tTok : 0;
-        reasoningOutput = Number.isSafeInteger(rTok) ? rTok : 0;
-      }
-    }
-
-    return {
-      model,
-      contextTokens,
-      lastStepIndex,
-      ...(hasUsageMetadata
-        ? { uncachedInput, cachedInput, outputTokens, textOutput, reasoningOutput, hasUsageMetadata: true }
-        : {}),
-    };
-  } catch (_error) {
-    return null;
-  }
-}
-
 function resolveAntigravityDbPath(transcriptPath) {
   if (!transcriptPath || typeof transcriptPath !== "string") return null;
   const m = transcriptPath.match(/^(.*)[/\\]brain[/\\]([^/\\]+)[/\\]\.system_generated[/\\]logs[/\\]transcript.*\.jsonl$/);
@@ -20955,17 +20882,22 @@ function readAntigravityConversationDb(dbPath) {
     if (!Array.isArray(rows) || rows.length === 0) return null;
 
     const stepMap = new Map();
+    const generations = new Map();
+    const linked = [];
     for (const r of rows) {
       if (!r || typeof r.hex !== "string" || !r.hex.startsWith("X'")) continue;
       const buf = Buffer.from(r.hex.slice(2, -1), "hex");
       const info = extractAntigravityGenInfo(buf);
-      if (
-        info &&
-        info.lastStepIndex != null &&
-        (info.hasUsageMetadata || info.contextTokens > 0)
-      ) {
-        stepMap.set(info.lastStepIndex + 1, info);
+      if (!info || !(info.hasUsageMetadata || info.contextTokens > 0)) continue;
+      info.generationIdentity = antigravityGenerationIdentity(info, r.idx);
+      if (info.hasUsageMetadata && !generations.has(info.generationIdentity)) {
+        generations.set(info.generationIdentity, info);
       }
+      if (info.lastStepIndex != null) linked.push(info);
+    }
+    // A context-only alias can precede the reported counters for the same response.
+    for (const info of linked) {
+      stepMap.set(info.lastStepIndex + 1, generations.get(info.generationIdentity) || info);
     }
     return stepMap.size > 0 ? stepMap : null;
   } catch (_) {
@@ -21036,6 +20968,25 @@ async function parseAntigravityFile({
       typeof initialLastPlannerModel === "string" ? initialLastPlannerModel : cachedModel;
   }
   let lastCompletedLine = Math.min(Number.isFinite(lastLine) ? lastLine : 0, lines.length);
+  // A copied turn can repeat a response id already billed for this cascade.
+  // Rebuild the identities of the already-parsed prefix when resuming.
+  const seenGenerations = new Set();
+  const consumesGeneration = (event) => {
+    const info = event?.type === "PLANNER_RESPONSE" && stepMap && Number.isFinite(event.step_index)
+      ? stepMap.get(event.step_index)
+      : null;
+    return info?.hasUsageMetadata && event.created_at && toUtcHalfHourStart(event.created_at)
+      ? info.generationIdentity
+      : null;
+  };
+  for (let i = 0; i < scanStart; i++) {
+    try {
+      const identity = consumesGeneration(JSON.parse(lines[i]));
+      if (identity) seenGenerations.add(identity);
+    } catch (_e) {
+      // Same readable-prefix behavior as the parser below.
+    }
+  }
 
   for (let i = scanStart; i < lines.length; i++) {
     const line = lines[i];
@@ -21067,7 +21018,11 @@ async function parseAntigravityFile({
       if (norm) currentModel = norm;
     }
 
-    if (!isNewEvent) {
+    const generationIdentity = consumesGeneration(parsed);
+    const duplicateGeneration = Boolean(generationIdentity && seenGenerations.has(generationIdentity));
+    if (generationIdentity) seenGenerations.add(generationIdentity);
+
+    if (!isNewEvent || duplicateGeneration) {
       if (parsed.type === "PLANNER_RESPONSE") {
         if (dbTurn?.hasUsageMetadata) {
           contextTokens =
@@ -21107,24 +21062,11 @@ async function parseAntigravityFile({
 
     if (parsed.type === "PLANNER_RESPONSE") {
       if (dbTurn?.hasUsageMetadata) {
-        const uncached = dbTurn.uncachedInput || 0;
-        const cached = dbTurn.cachedInput || 0;
-        const reasoning = dbTurn.reasoningOutput || 0;
-        let output = 0;
-        if (Number.isFinite(dbTurn.textOutput) && dbTurn.textOutput > 0) {
-          output = dbTurn.textOutput;
-        } else if (Number.isFinite(dbTurn.outputTokens)) {
-          output = Math.max(0, dbTurn.outputTokens - reasoning);
-        }
-        delta.input_tokens = uncached;
-        delta.cached_input_tokens = cached;
-        delta.output_tokens = output;
-        delta.reasoning_output_tokens = reasoning;
-        delta.total_tokens = uncached + cached + output + reasoning;
-        delta.billable_total_tokens = delta.total_tokens;
-        delta.conversation_count = 1;
+        delta = antigravityNativeTotals(dbTurn);
         billedPlanner = delta.total_tokens > 0;
-        contextTokens = dbContextTokens > 0 ? dbContextTokens : uncached + cached;
+        contextTokens = dbContextTokens > 0
+          ? dbContextTokens
+          : delta.input_tokens + delta.cached_input_tokens;
       } else {
         const content = typeof parsed.content === "string" ? parsed.content : "";
         const thinking = typeof parsed.thinking === "string" ? parsed.thinking : "";
@@ -21192,6 +21134,87 @@ async function parseAntigravityFile({
     lastPlannerModel,
     usageSource: stepMap ? "sqlite" : "estimated",
   };
+}
+
+// ModelUsageStats totals: uncached input, cache read, cache write, visible output
+// and thinking. Thinking is counted once, apart from visible output.
+function antigravityNativeTotals(info) {
+  const tokens = (value) => (Number.isSafeInteger(value) && value > 0 ? value : 0);
+  const delta = initTotals();
+  const reasoning = tokens(info?.reasoningOutput);
+  delta.input_tokens = tokens(info?.uncachedInput);
+  delta.cached_input_tokens = tokens(info?.cachedInput);
+  delta.cache_creation_input_tokens = tokens(info?.cacheWrite);
+  delta.output_tokens = tokens(info?.textOutput) > 0
+    ? tokens(info.textOutput)
+    : Math.max(0, tokens(info?.outputTokens) - reasoning);
+  delta.reasoning_output_tokens = reasoning;
+  delta.total_tokens = delta.input_tokens + delta.cached_input_tokens +
+    delta.cache_creation_input_tokens + delta.output_tokens + delta.reasoning_output_tokens;
+  delta.billable_total_tokens = delta.total_tokens;
+  delta.conversation_count = 1;
+  return delta;
+}
+
+const ANTIGRAVITY_NATIVE_USAGE_SOURCE = "native";
+
+// The database and its WAL together identify the native snapshot.
+async function statAntigravityDatabase(dbPath) {
+  const db = await fs.stat(dbPath).catch(() => null);
+  if (!db || !db.isFile()) return null;
+  const wal = await fs.stat(`${dbPath}-wal`).catch(() => null);
+  const part = (st) => (st ? `${st.ino || 0}:${st.size}:${st.mtimeMs}` : "-");
+  return `${part(db)}|${part(wal)}`;
+}
+
+function antigravityBilledKey(identity) {
+  return crypto.createHash("sha256").update(String(identity)).digest("hex").slice(0, 16);
+}
+
+// Bills a cascade that has only its native conversation database. Each
+// response identity is billed once; the cursor keeps short hashes of them.
+async function parseAntigravityNativeDatabase({
+  filePath,
+  dbPath,
+  billedGenerations,
+  hourlyState,
+  touchedBuckets,
+  source,
+  projectState,
+  projectTouchedBuckets,
+  projectRef,
+  projectKey,
+}) {
+  let native;
+  try {
+    native = await require("./antigravity-native").readAntigravityNativeSession(dbPath);
+  } catch (_err) {
+    return null;
+  }
+  const billed = new Set(Array.isArray(billedGenerations) ? billedGenerations : []);
+  const defaultModel = await readAntigravityDefaultModel(filePath);
+  let eventsAggregated = 0;
+  for (const event of native.events) {
+    const billedKey = antigravityBilledKey(event.generation_identity);
+    if (billed.has(billedKey)) continue;
+    const bucketStart = event.created_at ? toUtcHalfHourStart(event.created_at) : null;
+    const delta = antigravityNativeTotals(event.native_usage);
+    // An unbillable alias leaves the identity open for a later valid record.
+    if (!bucketStart || delta.total_tokens <= 0) continue;
+    const model =
+      normalizeAntigravityTranscriptModel(event.native_usage?.model) || defaultModel || "antigravity-unknown";
+    const bucket = getHourlyBucket(hourlyState, source, model, bucketStart);
+    addTotals(bucket.totals, delta);
+    touchedBuckets.add(bucketKey(source, model, bucketStart));
+    if (projectKey && projectState && projectTouchedBuckets) {
+      const projectBucket = getProjectBucket(projectState, projectKey, source, bucketStart, projectRef);
+      addTotals(projectBucket.totals, delta);
+      projectTouchedBuckets.add(projectBucketKey(projectKey, source, bucketStart));
+    }
+    billed.add(billedKey);
+    eventsAggregated += 1;
+  }
+  return { eventsAggregated, billedGenerations: [...billed] };
 }
 
 async function readAntigravityDefaultModel(filePath) {
@@ -23599,6 +23622,7 @@ module.exports = {
   resolveAntigravityDbPath,
   extractAntigravityGenInfo,
   readAntigravityConversationDb,
+  antigravityNativeTotals,
 
   // Trae SOLO (ByteDance AI IDE)
   resolveTraePath,

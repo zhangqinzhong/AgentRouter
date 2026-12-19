@@ -57,7 +57,8 @@ const cacheByDevinSelection = {
   on: { data: null, expiresAtMs: 0 },
 };
 function devinSelectionKey(options) {
-  return (options?.devinEnabled === true ? "on" : "off") + (options?.provider ? `:${options.provider}` : "");
+  return (options?.devinEnabled === true ? "on" : "off") + (options?.provider ? `:${options.provider}` : "")
+    + (options?.codexAccountKey ? `-codex:${options.codexAccountKey}` : "");
 }
 const CACHE_TTL_MS = 2 * 60 * 1000;
 // Must stay below the macOS app's post-reset re-fetch grace (10s in
@@ -2511,6 +2512,13 @@ function hasCodexWindow(limits) {
   );
 }
 
+// Bind cached Codex windows to the logged-in ChatGPT account. Only a short hash
+// of auth.json's account id is stored or returned (upstream 372168df).
+function codexAccountKeyFor(auth) {
+  const accountId = typeof auth?.accountId === "string" ? auth.accountId.trim() : "";
+  return accountId ? crypto.createHash("sha256").update(accountId).digest("hex").slice(0, 24) : null;
+}
+
 function normalizeCodexCachedLimits(
   raw,
   { nowMs = Date.now(), maxAgeMs = CODEX_LIMITS_CACHE_MAX_AGE_MS } = {},
@@ -2523,6 +2531,7 @@ function normalizeCodexCachedLimits(
   const cached = {
     configured: true,
     error: null,
+    account_key: typeof raw?.account_key === "string" ? raw.account_key : null,
     plan_type: typeof raw?.plan_type === "string" ? raw.plan_type : null,
     primary_window: isCodexCacheWindowUsable(raw?.primary_window, { nowMs }) ? raw.primary_window : null,
     secondary_window: isCodexCacheWindowUsable(raw?.secondary_window, { nowMs }) ? raw.secondary_window : null,
@@ -2536,21 +2545,27 @@ function normalizeCodexCachedLimits(
   return hasCodexWindow(cached) ? cached : null;
 }
 
-function readCodexLimitsCache({ home, nowMs = Date.now(), maxAgeMs = CODEX_LIMITS_CACHE_MAX_AGE_MS } = {}) {
+// The identity is required: a cache written for another account (or before
+// account binding existed) is never served.
+function readCodexLimitsCache({ home, nowMs = Date.now(), maxAgeMs = CODEX_LIMITS_CACHE_MAX_AGE_MS, identity } = {}) {
+  if (typeof identity !== "string" || !identity) return null;
   const cachePath = resolveCodexLimitsCachePath({ home });
   try {
     const parsed = JSON.parse(fs.readFileSync(cachePath, "utf8"));
-    return normalizeCodexCachedLimits(parsed?.codex, { nowMs, maxAgeMs });
+    if (parsed?.codex?.account_key !== identity) return null;
+    return normalizeCodexCachedLimits(parsed.codex, { nowMs, maxAgeMs });
   } catch (_error) {
     return null;
   }
 }
 
-function writeCodexLimitsCache(limits, { home, nowMs = Date.now() } = {}) {
+function writeCodexLimitsCache(limits, { home, nowMs = Date.now(), identity = limits?.account_key } = {}) {
   if (!limits?.configured || limits.error || !hasCodexWindow(limits)) return;
+  if (typeof identity !== "string" || !identity) return;
   const cachePath = resolveCodexLimitsCachePath({ home });
   const payload = {
     codex: {
+      account_key: identity,
       plan_type: limits.plan_type || null,
       primary_window: limits.primary_window || null,
       secondary_window: limits.secondary_window || null,
@@ -4007,8 +4022,12 @@ function cacheExpiresAtMs(data, fetchedAtMs) {
 }
 
 async function getUsageLimits(options = {}) {
-  const selection = devinSelectionKey(options);
   if (options.provider && !USAGE_LIMIT_PROVIDERS.includes(options.provider)) throw new Error("Unknown quota provider");
+  // Bind the aggregate and the fetch to one Codex auth snapshot, so an account
+  // switch never reuses the previous account's pending request or 2-minute cache.
+  const codexAuth = await readCodexAuthBundle({ home: options.home, env: options.env });
+  const codexAccountKey = codexAccountKeyFor(codexAuth);
+  const selection = devinSelectionKey({ ...options, codexAccountKey });
   const cache = cacheByDevinSelection[selection] || { data: null, expiresAtMs: 0 };
   const nowMs = Date.now();
   if (!options.forceRefresh && cache.data && nowMs < cache.expiresAtMs) {
@@ -4017,7 +4036,7 @@ async function getUsageLimits(options = {}) {
   if (inFlightByDevinSelection[selection]) {
     return inFlightByDevinSelection[selection];
   }
-  const promise = fetchUsageLimitsUncached(options).finally(() => {
+  const promise = fetchUsageLimitsUncached({ ...options, codexAuth, codexAccountKey }).finally(() => {
     if (inFlightByDevinSelection[selection] === promise) inFlightByDevinSelection[selection] = null;
   });
   inFlightByDevinSelection[selection] = promise;
@@ -4038,6 +4057,8 @@ async function fetchUsageLimitsUncached({
   allowCodexTokenRefresh = true,
   devinEnabled = false,
   provider,
+  codexAuth: preloadedCodexAuth,
+  codexAccountKey = codexAccountKeyFor(preloadedCodexAuth),
 } = {}) {
   const selected = (key) => !provider || provider === key;
   const selectProvider = (key, read) => selected(key) ? read() : Promise.resolve({ configured: false });
@@ -4046,7 +4067,7 @@ async function fetchUsageLimitsUncached({
   const [claudeOauth, claudeSubscription, codexAuth] = await Promise.all([
     !selected("claude") ? null : Promise.resolve().then(() => readClaudeCodeOauthToken({ platform, securityRunner, home, nowMs })),
     !selected("claude") ? null : Promise.resolve().then(() => detectClaudeCodeSubscriptionDetails({ platform, securityRunner, home })),
-    selected("codex") ? readCodexAuthBundle({ home, env }) : null,
+    !selected("codex") ? null : preloadedCodexAuth !== undefined ? preloadedCodexAuth : readCodexAuthBundle({ home, env }),
   ]);
   const claudeToken = claudeOauth?.accessToken || null;
   const desktopClaudeUsage = selected("claude") && !claudeToken
@@ -4376,7 +4397,7 @@ async function fetchUsageLimitsUncached({
       stale: false,
       cached_at: new Date(nowMs).toISOString(),
     };
-    writeCodexLimitsCache(codex, { home, nowMs });
+    writeCodexLimitsCache(codex, { home, nowMs, identity: codexAccountKey });
   } else if (codexRefreshRequiresReauth) {
     // Refresh token is dead — the user must re-run `codex` to log in again. Surface a
     // specific, actionable message rather than the generic "Fetch failed", but only
@@ -4390,13 +4411,14 @@ async function fetchUsageLimitsUncached({
     // Live fetch failed or timed out (Codex hits chatgpt.com fresh every poll with no
     // rate-limit cooldown, so a slow network shows up here often). Serve the last successful
     // read so the bars stay visible instead of a red error, mirroring the Claude stale path.
-    const cached = readCodexLimitsCache({ home, nowMs });
+    const cached = readCodexLimitsCache({ home, nowMs, identity: codexAccountKey });
     if (cached) {
       codex = cached;
     } else {
       codex = { configured: true, error: codexResult?.reason?.message || "Unknown error" };
     }
   }
+  if (codex?.configured && codexAccountKey) codex.account_key = codexAccountKey;
 
   // OpenCode Go: persist last successful windows so a transient timeout/5xx
   // (common on GFW-affected routes to opencode.ai) serves stale bars instead of
@@ -4533,7 +4555,7 @@ async function fetchUsageLimitsUncached({
   if (provider) {
     for (const key of Object.keys(data)) if (key !== "fetched_at" && key !== provider) delete data[key];
     // Share a targeted result with the menu without extending other accounts' TTL.
-    const aggregate = cacheByDevinSelection[devinSelectionKey({ devinEnabled })];
+    const aggregate = cacheByDevinSelection[devinSelectionKey({ devinEnabled, codexAccountKey })];
     if (aggregate?.data) {
       if (provider === "grokbot") {
         aggregate.data.cursor = { ...aggregate.data.cursor, quaternary_window: data.grokbot.primary_window,
@@ -4545,7 +4567,7 @@ async function fetchUsageLimitsUncached({
       } else aggregate.data = { ...aggregate.data, [provider]: data[provider] };
     }
   }
-  cacheByDevinSelection[devinSelectionKey({ devinEnabled, provider })] = {
+  cacheByDevinSelection[devinSelectionKey({ devinEnabled, provider, codexAccountKey })] = {
     data,
     expiresAtMs: cacheExpiresAtMs(data, nowMs),
   };

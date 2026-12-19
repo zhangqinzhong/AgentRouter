@@ -3,7 +3,7 @@ import Foundation
 struct UsageLimitsResponse: Codable, Equatable {
     let fetchedAt: String
     let claude: ClaudeLimits
-    let codex: CodexLimits
+    var codex: CodexLimits
     let cursor: CursorLimits
     let gemini: GeminiLimits
     let kimi: KimiLimits?
@@ -256,6 +256,8 @@ struct ClaudeExtraUsage: Codable, Equatable {
 }
 
 struct CodexLimits: Codable, Equatable {
+    /// Hash of the logged-in ChatGPT account; never the raw account id.
+    let accountKey: String?
     let configured: Bool
     let error: String?
     let planLabel: String?
@@ -272,6 +274,7 @@ struct CodexLimits: Codable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case configured, error, stale
+        case accountKey = "account_key"
         case planLabel = "plan_label"
         case primaryWindow = "primary_window"
         case secondaryWindow = "secondary_window"
@@ -686,7 +689,12 @@ extension UsageLimitsResponse {
         current: UsageLimitsResponse?,
         incoming: UsageLimitsResponse
     ) -> UsageLimitsResponse {
-        guard let current, !incoming.hasAnyProviderWithoutError else { return incoming }
+        guard var current, !incoming.hasAnyProviderWithoutError else { return incoming }
+        // A failed read after a Codex login switch must not keep showing the
+        // previous account's windows.
+        if current.codex.accountKey != incoming.codex.accountKey {
+            current.codex = incoming.codex
+        }
         return current
     }
 
