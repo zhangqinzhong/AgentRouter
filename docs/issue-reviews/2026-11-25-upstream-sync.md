@@ -81,3 +81,55 @@ before installing.
   Codex refresh-token rotation handling is noted for a later review.
 - The local memory runtime is turned off on this machine and its client
   integrations removed, at the user's request; the code path is unchanged.
+
+## 2026-12-19 follow-up (1.14.0-rc.6)
+
+Each upstream change since the previous review was classified against the
+AgentRouter code, and every proposed port was checked by a second reviewer
+before implementation; each implementation was reviewed again before merge.
+
+- Electron 42.11.18 is end of life (no release after 2026-10-21) and misses
+  the Chromium/V8 security backports shipped on 43–45. The desktop runtime moves
+  to Electron 45.8.2 (Chromium 156, Node 24.24), better-sqlite3 13.2 (Node-API
+  prebuilds) and electron-builder 26.18. Login items no longer pass the removed
+  `openAsHidden`, clipboard writes await the Promise API, and the plugin folder
+  picker remembers its last parent. Sandboxed preloads are guarded at build
+  time. The macOS floor becomes 13, below the tray's existing 14.
+- TokenTracker v1.5.45–v1.5.62: Antigravity native usage fields (#1121; model
+  enum no longer billed, thinking/visible output swapped back, cache writes,
+  response-id dedup, database-only agy CLI conversations) with a one-time
+  Antigravity history rebuild that fails closed; Codex quota cache bound to the
+  ChatGPT account (`372168df`, `aa3ef598`); Grok Build 2.0 `cursor::session`
+  quota (#1246); session-browser row reuse on title-index or ctime-only changes
+  (#1315); tray polling paused while the display sleeps or the screen is locked
+  (`62a5d503`); GPT-6.3 Astra/Healthcare, GPT-6.1 Terra and GPT-6 Luna
+  Healthcare, MiniMax-M4-Highspeed rates and the gpt-oss-120b alias bound
+  (#1267, #1273, #1286, `fe25bd12`). The long-context premium now also covers
+  GPT-6.1 Terra and GPT-6.2 Astra/Sol, which earlier refreshes left out.
+- Wake v0.10.3–v0.10.5 (`e978dde1`): questions behind a leading system-reminder
+  note (Claude desktop Code tab, Qoder) are kept, interrupt markers are
+  injected content, copied app databases live in a fresh 0700 folder,
+  PowerShell quoting covers curly quotes, and Codex sessions from managed
+  profile or extra homes resume with `CODEX_HOME` (not through the profile
+  launcher).
+- ai-memory v3.7.5 (`ac164bc1`): no migrations; secret scrubbing, CJK/NEAR
+  search and bounded downloads.
+- CliRelay main after v0.7.0: the Codex OAuth refresh no longer resends a
+  rejected refresh token, deduplicates concurrent refreshes, omits `scope` like
+  the official client and reports a re-login. The shipped gateway bundle
+  (`@the-next-ai/ai-gateway` 1.0.21) is patched at build time and the build
+  fails if the patch targets move.
+- cc-switch v4.0.40–v4.0.58: its vendored components were deleted or restyled
+  upstream and are kept as AgentRouter's own. Its release notes exposed an
+  AgentRouter bug: ending a Codex takeover replaced the whole `config.toml` with
+  the pre-takeover snapshot. Only AgentRouter-owned keys and its provider table
+  are now reverted; trust levels, MCP servers and other edits stay.
+- CCR: documentation only since v3.1.6.
+
+Not integrated, pending a decision: sharing rotated Codex tokens with
+`~/.codex/auth.json`; keeping a dormant provider table so sessions created
+during a takeover resume after it ends; waiting for ai-memory 3.7.6; moving the
+MiMo hook token off argv; new Wake sources (Qoder IDE, Qwen Work, Doubao Work,
+Alma, Droid), session links and origin badges; new TokenTracker quota
+providers. The gateway's own Grok OAuth reader (`agents/local-providers/grok.ts`)
+does not yet recognise `cursor::session` logins.

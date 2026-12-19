@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Fixes
+- Count Antigravity tokens from the correct native fields (no model id billed as input, thinking and output no longer swapped, cache writes counted), bill copied turns once, include agy CLI conversations without a transcript, and rebuild earlier Antigravity history once when every session can be re-read.
+- Keep trust levels, MCP servers and other edits in `~/.codex/config.toml` when a Codex takeover ends; only AgentRouter's own keys and provider table are reverted.
+- Stop resending a rejected Codex refresh token, share concurrent refreshes and ask for `codex login` when the login has expired.
+- Show questions sent from the Claude desktop Code tab and Qoder in the session browser, and stop treating interrupt markers as questions.
+- Resume Codex sessions from AgentRouter profile and extra Codex homes with their own `CODEX_HOME`.
+- Read Grok Build 2.0 logins for the Grok Build quota, and never show another ChatGPT account's Codex quota after switching logins.
+- Price GPT-6.3 Astra and Healthcare, GPT-6.1 Terra and GPT-6 Luna Healthcare, and MiniMax-M4-Highspeed at their own rates; apply the long-context premium to GPT-6.1 Terra and GPT-6.2 Astra/Sol and the Fast multiplier to GPT-6.3.
+- Reuse session-browser rows when Codex only renames a thread, and pause tray background refreshes while the display sleeps or the screen is locked.
+
+### Security
+- Move the desktop app to Electron 45.8.2 (Chromium 156) with better-sqlite3 13; Electron 42 no longer receives security fixes.
+- Copy other apps' session databases into a private temporary folder and quote curly apostrophes in PowerShell resume commands.
+
+### Maintenance
+- Upgrade the bundled ai-memory to 3.7.5.
+
 ## 1.14.0-rc.5 - 2026-12-15
 
 ### Fixes
