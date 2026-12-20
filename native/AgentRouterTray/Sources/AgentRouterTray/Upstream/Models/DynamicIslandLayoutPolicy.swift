@@ -26,8 +26,8 @@ enum DynamicIslandLayoutPolicy {
 
     /// The provider list consumes whatever vertical room remains after the
     /// header, summary cards, divider, footer, and shadow bleed.
-    static func limitsHeight(panelHeight: CGFloat) -> CGFloat {
-        max(minimumLimitsHeight, panelHeight - shadowBleed - fixedChromeHeight)
+    static func limitsHeight(panelHeight: CGFloat, extraContentHeight: CGFloat = 0) -> CGFloat {
+        max(minimumLimitsHeight, panelHeight - shadowBleed - fixedChromeHeight - max(0, extraContentHeight))
     }
 }
 

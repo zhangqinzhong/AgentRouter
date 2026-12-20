@@ -190,6 +190,14 @@ final class DynamicIslandController: NSObject {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in self?.state.settingsTick += 1 }
         })
+        observers.append(NotificationCenter.default.addObserver(
+            forName: .liveSessionOpened,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            // The clicked session's app comes forward; fold the island away.
+            Task { @MainActor [weak self] in self?.collapse() }
+        })
         let workspace = NSWorkspace.shared.notificationCenter
         observers.append(workspace.addObserver(
             forName: NSWorkspace.activeSpaceDidChangeNotification,
@@ -229,6 +237,8 @@ final class DynamicIslandController: NSObject {
 
     func setEnabled(_ enabled: Bool) {
         UserDefaults.standard.set(enabled, forKey: Self.enabledDefaultsKey)
+        emit("liveSessions", enabled ? "on" : "off")
+        if !enabled { LiveSessionStore.shared.clear() }
         cancelFullscreenSettleRetries()
         fullscreenActive = readFullscreenActive()
         applyPresence()

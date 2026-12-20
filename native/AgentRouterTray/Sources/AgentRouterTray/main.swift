@@ -43,6 +43,7 @@ import SwiftUI
    while let line=readLine(),let data=line.data(using:.utf8) { Task { @MainActor in
     if let obj=try? JSONSerialization.jsonObject(with:data) as? [String:Any],let type=obj["type"] as? String {
      if type=="activity" { self.status?.receiveHostActivity() }
+     else if type=="sessions" { LiveSessionStore.shared.apply(obj) }
      else if type=="hide" { StatusBarController.prepareForSystemAlert() }
      else if type=="preferences" {
       self.login.isEnabled = obj["launchAtLogin"] as? Bool ?? false
@@ -64,6 +65,8 @@ import SwiftUI
    if let data=try? JSONSerialization.data(withJSONObject:summary),let value=String(data:data,encoding:.utf8){emit("loaded",value)}
   }
   emit("ready", Bundle.module.bundlePath)
+  // The host scans live agent sessions only while the island can show them.
+  emit("liveSessions", island.isEnabled ? "on" : "off")
  }
 }
 let app=NSApplication.shared

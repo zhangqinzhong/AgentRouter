@@ -519,15 +519,37 @@ fn launch_claude_desktop(meta: &SessionMeta) -> ResumeOutcome {
 /// 侧随时在写)。解析失败/结构不符的文件跳过,扫不到回 None 走原 id。
 fn claude_desktop_owned_stem(cli_id: &str) -> Option<String> {
     // home_dir 走 adapters 的 AR_SESSION_HOME 改道,fixture 测试可以铺假索引
-    let root = crate::adapters::home_dir()?
-        .join("Library/Application Support/Claude/claude-code-sessions");
+    claude_desktop_owned_stem_under(&crate::adapters::home_dir()?, cli_id)
+}
+
+/// Claude Desktop 的会话索引目录。数据目录名随构建变(Claude、ClaudeNetwork、
+/// Claude-3p…),索引在 `<数据目录>/claude-code-sessions` 或其下的
+/// `desktop/claude-code-sessions`;只认 `Claude` 开头的数据目录,不碰别家 app。
+fn claude_desktop_index_roots(home: &Path) -> Vec<std::path::PathBuf> {
+    let support = home.join("Library/Application Support");
+    let mut roots: Vec<_> = std::fs::read_dir(&support)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|d| d.file_name().to_str().is_some_and(|n| n.starts_with("Claude")))
+        .flat_map(|d| {
+            let base = d.path();
+            [base.join("claude-code-sessions"), base.join("desktop/claude-code-sessions")]
+        })
+        .filter(|p| p.is_dir())
+        .collect();
+    roots.sort();
+    roots
+}
+
+fn claude_desktop_owned_stem_under(home: &Path, cli_id: &str) -> Option<String> {
     let sub = |d: std::fs::DirEntry| std::fs::read_dir(d.path()).into_iter().flatten().flatten();
     // desktop 可能留有多个 <acct>/<org> 目录,而 claude://resume 只在当前
     // 登录账户下找 local_<stem>;当前账户 AgentRouter 无从得知,多份命中时取
     // mtime 最新的记录(基本即活跃账户),别听目录枚举顺序的
-    std::fs::read_dir(root)
-        .ok()?
-        .flatten()
+    claude_desktop_index_roots(home)
+        .into_iter()
+        .flat_map(|root| std::fs::read_dir(root).into_iter().flatten().flatten())
         .flat_map(sub)
         .flat_map(sub)
         .filter_map(|f| {
@@ -654,6 +676,25 @@ pub(super) fn reveal_path(path: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_index_lookup_covers_renamed_data_directories() {
+        let home = tempfile::tempdir().unwrap();
+        let cli = "11111111-1111-4111-8111-111111111111";
+        let stem = "22222222-2222-4222-8222-222222222222";
+        let write = |rel: &str, body: String| {
+            let p = home.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        };
+        let record = |s: &str| format!(r#"{{"sessionId":"local_{s}","cliSessionId":"{cli}"}}"#);
+        // 别家 app 的同形目录不认
+        write("Library/Application Support/Other/claude-code-sessions/a/o/local_x.json", record("33333333-3333-4333-8333-333333333333"));
+        assert_eq!(claude_desktop_owned_stem_under(home.path(), cli), None);
+        write(&format!("Library/Application Support/ClaudeNetwork/desktop/claude-code-sessions/a/o/local_{stem}.json"), record(stem));
+        assert_eq!(claude_desktop_owned_stem_under(home.path(), cli).as_deref(), Some(stem));
+        assert_eq!(claude_desktop_owned_stem_under(home.path(), "44444444-4444-4444-8444-444444444444"), None);
+    }
 
     #[test]
     fn uuid_gate_matches_desktop_handlers() {

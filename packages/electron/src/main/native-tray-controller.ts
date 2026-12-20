@@ -1,4 +1,5 @@
 import { nativeMenuData } from "./native-menu-data";
+import { LiveSessionFeed } from "./native-live-sessions";
 import { PausableRefreshTimer } from "./native-tray-refresh-timer";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -17,6 +18,7 @@ export class NativeTrayController {
   private readyTimeout?: NodeJS.Timeout;
   private unsubscribe?: () => void;
   private stopped = false;
+  private readonly liveSessions = new LiveSessionFeed((message) => this.send(message));
   constructor(private readonly open: (settings: boolean, update?: boolean) => void, private readonly failed: () => void) {}
   start(): boolean {
     const binary = app.isPackaged ? path.join(process.resourcesPath, "native", "AgentRouterTray") : path.join(__dirname, "native", "AgentRouterTray");
@@ -40,7 +42,9 @@ export class NativeTrayController {
         else if (event.event === "about") { app.showAboutPanel(); }
         else if (event.event === "launchAtLogin") { const enabled = event.value === "true"; app.setLoginItemSettings({openAtLogin:enabled}); void loadAppConfig().then(config=>saveAppConfig({...config,launchAtLogin:enabled})).then(config=>this.refresh(config)); }
         else if (event.event === "quit") app.quit();
-        else if (event.event === "backgroundRefresh") this.refreshTimer.setPaused(event.value === "paused");
+        else if (event.event === "backgroundRefresh") { this.refreshTimer.setPaused(event.value === "paused"); this.liveSessions.setPaused(event.value === "paused"); }
+        else if (event.event === "liveSessions") { if (event.value === "on" && this.liveSessions.isEnabled) this.liveSessions.resend(); else this.liveSessions.setEnabled(event.value === "on"); }
+        else if (event.event === "openSession" && typeof event.value === "string") { this.hide(); void this.liveSessions.open(event.value); }
 
         else if (event.event === "ready" || event.event === "refresh") { if (this.readyTimeout) clearTimeout(this.readyTimeout); void this.refresh(); }
       } catch { /* Ignore incomplete or unknown native messages. */ }
@@ -61,6 +65,7 @@ export class NativeTrayController {
   destroy(): void { this.stopped = true; this.stop(); }
   private stop(): void {
     this.refreshTimer.stop();
+    this.liveSessions.stop();
     if (this.readyTimeout) clearTimeout(this.readyTimeout);
     this.unsubscribe?.(); this.unsubscribe = undefined;
     const child = this.child; this.child = undefined;

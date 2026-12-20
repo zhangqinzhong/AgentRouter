@@ -2,7 +2,11 @@
 
 ## Unreleased
 
+### Features
+- Show live Claude Code and Codex sessions in the Dynamic Island: counts of sessions that need you, just finished or are running next to the notch, and a list on hover that brings the session's Claude or Codex window or terminal tab forward. Status comes from Claude Code's own session registry, Claude Desktop's session index and Codex rollouts; no hooks are installed.
+
 ### Fixes
+- Find Claude Desktop sessions in renamed app data directories (such as `ClaudeNetwork/desktop`) before resuming, so opening a session from the session browser focuses the existing Desktop session instead of importing a copy.
 - Count Antigravity tokens from the correct native fields (no model id billed as input, thinking and output no longer swapped, cache writes counted), bill copied turns once, include agy CLI conversations without a transcript, and rebuild earlier Antigravity history once when every session can be re-read.
 - Keep trust levels, MCP servers and other edits in `~/.codex/config.toml` when a Codex takeover ends; only AgentRouter's own keys and provider table are reverted.
 - Stop resending a rejected Codex refresh token, share concurrent refreshes and ask for `codex login` when the login has expired.

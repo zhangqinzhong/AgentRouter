@@ -27,6 +27,7 @@ struct DynamicIslandView: View {
     @State private var menuBarIcon: NSImage? = nil
     @State private var wingMetrics = WingSelection.default
     @State private var compactModeEnabled = false
+    @ObservedObject private var liveSessions = LiveSessionStore.shared
 
     var body: some View {
         // Referenced so currency/locale changes force a re-render.
@@ -159,7 +160,8 @@ struct DynamicIslandView: View {
         let geo = state.geometry
         let metrics = wingMetrics
         return HStack(spacing: 0) {
-            Group {
+            HStack(spacing: 8) {
+                LiveSessionWingBadge(store: liveSessions)
                 if compactModeEnabled {
                     compactRingWingView()
                 } else {
@@ -178,9 +180,9 @@ struct DynamicIslandView: View {
         .background(
             HStack(spacing: 0) {
                 if compactModeEnabled {
-                    measured(compactRingWingView())
+                    measured(HStack(spacing: 8) { LiveSessionWingBadge(store: liveSessions); compactRingWingView() })
                 } else {
-                    measured(buildWingView(for: metrics.left))
+                    measured(HStack(spacing: 8) { LiveSessionWingBadge(store: liveSessions); buildWingView(for: metrics.left) })
                 }
                 measured(buildWingView(for: metrics.right, suppressValue: compactModeEnabled))
             }
@@ -513,6 +515,8 @@ struct DynamicIslandView: View {
     /// whole island within `maxExpandedHeight` and the panel's bounds.
     private var expandedContent: some View {
         VStack(alignment: .leading, spacing: 10) {
+            LiveSessionsSection(store: liveSessions)
+
             SummaryCardsView(
                 todayTokens: viewModel.todayTokens,
                 todayCost: viewModel.todayCost,
@@ -530,7 +534,13 @@ struct DynamicIslandView: View {
             ScrollView(.vertical, showsIndicators: false) {
                 UsageLimitsView(limits: viewModel.usageLimits, subscriptions: viewModel.subscriptions)
             }
-            .frame(maxHeight: DynamicIslandLayoutPolicy.limitsHeight(panelHeight: state.panelSize.height))
+            .frame(maxHeight: DynamicIslandLayoutPolicy.limitsHeight(
+                panelHeight: state.panelSize.height,
+                extraContentHeight: LiveSessionPresentation.estimatedHeight(
+                    rows: liveSessions.rows,
+                    footer: LiveSessionPresentation.footer(more: liveSessions.more, idle: liveSessions.idle) != nil
+                )
+            ))
 
             Divider()
                 .opacity(0.4)
