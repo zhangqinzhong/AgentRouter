@@ -1,5 +1,5 @@
 {
   "baseVersion": "1.13.0",
   "change": "minor",
-  "reason": "Add global profile recovery, per-provider deferred tool loading, OpenAI-compatible reasoning model metadata, new quota presets, native image generation in Codex profiles, Antigravity sessions from every app data directory, model presets for relay providers and live agent sessions in the Dynamic Island; absorb upstream gateway, pricing and memory updates and open the main window at a working size."
+  "reason": "Add global profile recovery, per-provider deferred tool loading, OpenAI-compatible reasoning model metadata, new quota presets, native image generation in Codex profiles, Antigravity sessions from every app data directory, model presets for relay providers and live agent sessions with separate display settings in the Dynamic Island; absorb upstream gateway, pricing and memory updates and open the main window at a working size."
 }

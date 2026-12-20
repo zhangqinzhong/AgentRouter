@@ -2,9 +2,17 @@
 
 ## Unreleased
 
+## 1.14.0-rc.8 - 2026-12-20
+
 ### Features
 - Hide the usage summary cards or the whole usage limits section in the expanded Dynamic Island from the tray menu's new Island Content submenu.
 - Give the Dynamic Island its own limit display settings (shown providers, order, used or remaining, subscriptions), separate from the menu bar panel and starting from its current choices.
+
+### Fixes
+- Remove the empty strip under the Dynamic Island's session list when the usage summary and limits are hidden.
+
+### Maintenance
+- Sign local macOS builds on machines with a Developer ID certificate again.
 
 ## 1.14.0-rc.7 - 2026-12-20
 

@@ -1,6 +1,6 @@
 {
   "name": "@agentrouter/ui",
-  "version": "1.14.0-rc.7",
+  "version": "1.14.0-rc.8",
   "private": true,
   "description": "AgentRouter web management UI.",
   "scripts": {
