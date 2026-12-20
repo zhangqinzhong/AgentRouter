@@ -3,7 +3,7 @@
 ## Unreleased
 
 ### Features
-- Hide the usage summary cards in the expanded Dynamic Island from the tray menu's new Island Content submenu.
+- Hide the usage summary cards or the whole usage limits section in the expanded Dynamic Island from the tray menu's new Island Content submenu.
 - Give the Dynamic Island its own limit display settings (shown providers, order, used or remaining, subscriptions), separate from the menu bar panel and starting from its current choices.
 
 ## 1.14.0-rc.7 - 2026-12-20

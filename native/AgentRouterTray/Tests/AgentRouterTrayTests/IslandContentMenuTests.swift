@@ -32,14 +32,20 @@ final class IslandContentMenuTests: XCTestCase {
         XCTAssertFalse(IslandContentSettings.showSummary(defaults))
     }
 
+    func testLimitsShowUntilTurnedOff() {
+        XCTAssertTrue(IslandContentSettings.showLimits(defaults))
+        defaults.set(false, forKey: IslandContentSettings.showLimitsKey)
+        XCTAssertFalse(IslandContentSettings.showLimits(defaults))
+    }
+
     func testSubmenuFollowsTheIslandItemWithCurrentState() {
         defaults.set(false, forKey: IslandContentSettings.showSummaryKey)
         let menu = trayMenu()
         IslandContentMenu.insert(into: menu, islandEnabled: true, defaults: defaults)
         XCTAssertEqual(menu.items.map(\.title), ["Today", Strings.menuDynamicIsland, IslandContentMenu.submenuTitle, Strings.menuMenuBarIcon])
-        let summary = menu.items[2].submenu?.items.first
-        XCTAssertEqual(summary?.title, IslandContentMenu.summaryTitle)
-        XCTAssertEqual(summary?.state, .off)
+        let items = menu.items[2].submenu?.items ?? []
+        XCTAssertEqual(items.map(\.title), [IslandContentMenu.summaryTitle, IslandContentMenu.limitsTitle])
+        XCTAssertEqual(items.map(\.state), [.off, .on])
     }
 
     func testNoSubmenuWhileTheIslandIsOff() {

@@ -29,6 +29,7 @@ struct DynamicIslandView: View {
     @State private var compactModeEnabled = false
     @ObservedObject private var liveSessions = LiveSessionStore.shared
     @AppStorage(IslandContentSettings.showSummaryKey) private var showSummary = IslandContentSettings.showSummaryDefault
+    @AppStorage(IslandContentSettings.showLimitsKey) private var showLimits = IslandContentSettings.showLimitsDefault
 
     var body: some View {
         // Referenced so currency/locale changes force a re-render.
@@ -534,16 +535,18 @@ struct DynamicIslandView: View {
             // Self-sizing up to the cap (outer `.fixedSize` makes the scroll
             // view hug its content), scrollable beyond it — many configured
             // providers must not push the island past the panel's bottom.
-            ScrollView(.vertical, showsIndicators: false) {
-                UsageLimitsView(limits: viewModel.usageLimits, subscriptions: viewModel.subscriptions, settings: .island)
+            if showLimits {
+                ScrollView(.vertical, showsIndicators: false) {
+                    UsageLimitsView(limits: viewModel.usageLimits, subscriptions: viewModel.subscriptions, settings: .island)
+                }
+                .frame(maxHeight: DynamicIslandLayoutPolicy.limitsHeight(
+                    panelHeight: state.panelSize.height,
+                    extraContentHeight: LiveSessionPresentation.estimatedHeight(
+                        rows: liveSessions.rows,
+                        footer: LiveSessionPresentation.footer(more: liveSessions.more, idle: liveSessions.idle) != nil
+                    )
+                ))
             }
-            .frame(maxHeight: DynamicIslandLayoutPolicy.limitsHeight(
-                panelHeight: state.panelSize.height,
-                extraContentHeight: LiveSessionPresentation.estimatedHeight(
-                    rows: liveSessions.rows,
-                    footer: LiveSessionPresentation.footer(more: liveSessions.more, idle: liveSessions.idle) != nil
-                )
-            ))
 
             Divider()
                 .opacity(0.4)
