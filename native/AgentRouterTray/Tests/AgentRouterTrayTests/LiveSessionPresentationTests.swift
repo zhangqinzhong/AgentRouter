@@ -25,7 +25,7 @@ final class LiveSessionPresentationTests: XCTestCase {
     func testEstimatedHeightCountsGroupsRowsAndFooter() {
         XCTAssertEqual(LiveSessionPresentation.estimatedHeight(rows: [], footer: true), 0)
         let rows = [row("running", key: "a"), row("running", key: "b"), row("waiting", key: "c")].compactMap { $0 }
-        let expected = 2 * LiveSessionPresentation.groupHeaderHeight + 3 * LiveSessionPresentation.rowHeight + LiveSessionPresentation.footerHeight + 10
+        let expected = 2 * LiveSessionPresentation.groupHeaderHeight + 3 * LiveSessionPresentation.rowHeight + LiveSessionPresentation.footerHeight
         XCTAssertEqual(LiveSessionPresentation.estimatedHeight(rows: rows, footer: true), expected)
     }
 

@@ -137,7 +137,7 @@ enum LiveSessionPresentation {
     static func estimatedHeight(rows: [LiveSessionRow], footer: Bool) -> CGFloat {
         guard !rows.isEmpty else { return 0 }
         let groups = Set(rows.map(\.state)).count
-        return CGFloat(groups) * groupHeaderHeight + CGFloat(rows.count) * rowHeight + (footer ? footerHeight : 0) + 10
+        return CGFloat(groups) * groupHeaderHeight + CGFloat(rows.count) * rowHeight + (footer ? footerHeight : 0)
     }
 
     static func groups(_ rows: [LiveSessionRow]) -> [(LiveSessionState, [LiveSessionRow])] {
@@ -210,7 +210,6 @@ struct LiveSessionsSection: View {
                             .padding(.leading, 8)
                     }
                 }
-                .padding(.bottom, 10)
             }
         }
     }
