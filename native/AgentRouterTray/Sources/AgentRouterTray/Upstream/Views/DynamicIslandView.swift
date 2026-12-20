@@ -199,7 +199,7 @@ struct DynamicIslandView: View {
     /// providers are filtered exactly like the menu bar. Reads preferences
     /// once per render.
     private func resolveWingMetrics() -> WingSelection {
-        let hidden = LimitsSettingsStore.shared.hiddenProviders
+        let hidden = LimitsSettingsStore.island.hiddenProviders
         let ids = MenuBarDisplayPreferences.read()
         func metric(at index: Int, fallback: MenuBarDisplayMetric) -> MenuBarDisplayMetric? {
             guard ids.indices.contains(index) else { return fallback }
@@ -285,7 +285,7 @@ struct DynamicIslandView: View {
             primarySlot: wingMetrics.left,
             secondarySlot: wingMetrics.right,
             limits: viewModel.usageLimits,
-            hiddenProviders: LimitsSettingsStore.shared.hiddenProviders
+            hiddenProviders: LimitsSettingsStore.island.hiddenProviders
         )
     }
 
@@ -293,7 +293,7 @@ struct DynamicIslandView: View {
         guard let ringMetric else { return nil }
         return DynamicIslandCompactPolicy.ringValues(
             pct: viewModel.usageLimits?.utilizationPercent(for: ringMetric),
-            displayMode: LimitsSettingsStore.shared.displayMode
+            displayMode: LimitsSettingsStore.island.displayMode
         )
     }
 
@@ -382,7 +382,7 @@ struct DynamicIslandView: View {
     /// no error) and its display-mode/rounding rules so both surfaces agree.
     private func limitPercentText(for metric: MenuBarDisplayMetric) -> String? {
         guard let pct = viewModel.usageLimits?.utilizationPercent(for: metric) else { return nil }
-        return LimitsSettingsStore.formatPercentText(pct)
+        return LimitsSettingsStore.formatPercentText(pct, keyPrefix: LimitsSettingsStore.islandKeyPrefix)
     }
 
     private func measured<Content: View>(_ content: Content) -> some View {
@@ -535,7 +535,7 @@ struct DynamicIslandView: View {
             // view hug its content), scrollable beyond it — many configured
             // providers must not push the island past the panel's bottom.
             ScrollView(.vertical, showsIndicators: false) {
-                UsageLimitsView(limits: viewModel.usageLimits, subscriptions: viewModel.subscriptions)
+                UsageLimitsView(limits: viewModel.usageLimits, subscriptions: viewModel.subscriptions, settings: .island)
             }
             .frame(maxHeight: DynamicIslandLayoutPolicy.limitsHeight(
                 panelHeight: state.panelSize.height,

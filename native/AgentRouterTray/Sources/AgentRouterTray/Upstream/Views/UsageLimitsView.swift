@@ -4,7 +4,7 @@ import AppKit
 struct UsageLimitsView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @ObservedObject private var settings = LimitsSettingsStore.shared
+    @ObservedObject private var settings: LimitsSettingsStore
     @State private var showSettings = false
     /// Width of the widest visible row label; all label columns match it so
     /// bars align without reserving space for labels that aren't on screen.
@@ -15,6 +15,14 @@ struct UsageLimitsView: View {
     @State private var explainingProvider: String?
     let limits: UsageLimitsResponse?
     var subscriptions: [SubscriptionRecord] = []
+
+    /// `settings` picks whose display preferences apply: the menu bar
+    /// panel's (shared) or the Dynamic Island's own.
+    init(limits: UsageLimitsResponse?, subscriptions: [SubscriptionRecord] = [], settings: LimitsSettingsStore = .shared) {
+        self.limits = limits
+        self.subscriptions = subscriptions
+        self._settings = ObservedObject(wrappedValue: settings)
+    }
 
     private static let rowColumnSpacing: CGFloat = 5
     private static let percentColumnWidth: CGFloat = 34

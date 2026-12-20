@@ -35,6 +35,14 @@ final class LimitsSettingsStore: ObservableObject {
 
     static let shared = LimitsSettingsStore(userDefaults: .standard)
 
+    /// The Dynamic Island's own display preferences, stored under separate
+    /// keys so the island and the menu bar panel can show different
+    /// providers, order and used/remaining mode. Starts as a copy of the
+    /// menu bar panel's choices. Opt-in providers still need the shared
+    /// store's consent before anything is fetched.
+    static let island = LimitsSettingsStore(userDefaults: .standard, keyPrefix: islandKeyPrefix, seed: shared)
+    static let islandKeyPrefix = "DynamicIsland."
+
     /// All known provider identifiers, in default display order.
     static let allProviders: [String] = ["claude", "codex", "cursor", "gemini", "kimi", "kiro", "grok", "copilot", "antigravity", "zcode", "opencodeGo", "commandCode", "qoder", "qoderCn", "codingPlan", "agentPlan", "devin"]
 
@@ -107,40 +115,51 @@ final class LimitsSettingsStore: ObservableObject {
     private static let showSubscriptionsKey = "LimitsShowSubscriptions"
     private static let updatedAtKey = "LimitsPreferencesUpdatedAt"
     private let userDefaults: UserDefaults
+    /// Prepended to every key; empty for the shared menu bar store.
+    let keyPrefix: String
 
     // MARK: - Init
 
-    init(userDefaults: UserDefaults) {
+    init(userDefaults: UserDefaults, keyPrefix: String = "", seed: LimitsSettingsStore? = nil) {
         self.userDefaults = userDefaults
-        let savedOrder = userDefaults.stringArray(forKey: Self.orderKey)
-        let savedVis = userDefaults.dictionary(forKey: Self.visibilityKey)
+        self.keyPrefix = keyPrefix
+        if let seed, userDefaults.object(forKey: keyPrefix + Self.orderKey) == nil {
+            self.providerOrder = seed.providerOrder
+            self.providerVisibility = seed.providerVisibility
+            self.displayMode = seed.displayMode
+            self.showSubscriptions = seed.showSubscriptions
+            self.updatedAt = nil
+        } else {
+            let savedOrder = userDefaults.stringArray(forKey: keyPrefix + Self.orderKey)
+            let savedVis = userDefaults.dictionary(forKey: keyPrefix + Self.visibilityKey)
 
-        self.providerOrder = Self.normalizeProviderOrder(savedOrder)
-        self.providerVisibility = Self.normalizeProviderVisibility(savedVis)
-        self.displayMode = Self.readDisplayMode(from: userDefaults)
-        self.showSubscriptions = Self.readShowSubscriptions(from: userDefaults)
-        self.updatedAt = Self.readUpdatedAt(from: userDefaults)
+            self.providerOrder = Self.normalizeProviderOrder(savedOrder)
+            self.providerVisibility = Self.normalizeProviderVisibility(savedVis)
+            self.displayMode = Self.readDisplayMode(from: userDefaults, keyPrefix: keyPrefix)
+            self.showSubscriptions = Self.readShowSubscriptions(from: userDefaults, keyPrefix: keyPrefix)
+            self.updatedAt = Self.readUpdatedAt(from: userDefaults, keyPrefix: keyPrefix)
+        }
 
         save()
     }
 
-    private static func readDisplayMode(from userDefaults: UserDefaults) -> LimitDisplayMode {
-        guard let raw = userDefaults.string(forKey: displayModeKey),
+    private static func readDisplayMode(from userDefaults: UserDefaults, keyPrefix: String = "") -> LimitDisplayMode {
+        guard let raw = userDefaults.string(forKey: keyPrefix + displayModeKey),
               let parsed = LimitDisplayMode(rawValue: raw) else {
             return .used
         }
         return parsed
     }
 
-    private static func readUpdatedAt(from userDefaults: UserDefaults) -> Int64? {
-        parseUpdatedAt(userDefaults.object(forKey: updatedAtKey))
+    private static func readUpdatedAt(from userDefaults: UserDefaults, keyPrefix: String = "") -> Int64? {
+        parseUpdatedAt(userDefaults.object(forKey: keyPrefix + updatedAtKey))
     }
 
-    private static func readShowSubscriptions(from userDefaults: UserDefaults) -> Bool {
-        guard userDefaults.object(forKey: showSubscriptionsKey) != nil else {
+    private static func readShowSubscriptions(from userDefaults: UserDefaults, keyPrefix: String = "") -> Bool {
+        guard userDefaults.object(forKey: keyPrefix + showSubscriptionsKey) != nil else {
             return true
         }
-        return userDefaults.bool(forKey: showSubscriptionsKey)
+        return userDefaults.bool(forKey: keyPrefix + showSubscriptionsKey)
     }
 
     private static func normalizeShowSubscriptions(_ raw: Any?) -> Bool {
@@ -182,9 +201,9 @@ final class LimitsSettingsStore: ObservableObject {
     /// Formats a raw utilization percent for compact surfaces (menu bar,
     /// Dynamic Island wings), honoring the shared used/remaining display mode
     /// and rounding to the nearest integer so both surfaces always agree.
-    static func formatPercentText(_ utilization: Double, defaults: UserDefaults = .standard) -> String {
+    static func formatPercentText(_ utilization: Double, defaults: UserDefaults = .standard, keyPrefix: String = "") -> String {
         let raw = min(max(utilization, 0), 100)
-        let displayed = readDisplayMode(from: defaults) == .remaining ? (100 - raw) : raw
+        let displayed = readDisplayMode(from: defaults, keyPrefix: keyPrefix) == .remaining ? (100 - raw) : raw
         return "\(Int(displayed.rounded()))%"
     }
 
@@ -432,14 +451,14 @@ final class LimitsSettingsStore: ObservableObject {
     }
 
     private func save() {
-        userDefaults.set(providerOrder, forKey: Self.orderKey)
-        userDefaults.set(providerVisibility, forKey: Self.visibilityKey)
-        userDefaults.set(displayMode.rawValue, forKey: Self.displayModeKey)
-        userDefaults.set(showSubscriptions, forKey: Self.showSubscriptionsKey)
+        userDefaults.set(providerOrder, forKey: keyPrefix + Self.orderKey)
+        userDefaults.set(providerVisibility, forKey: keyPrefix + Self.visibilityKey)
+        userDefaults.set(displayMode.rawValue, forKey: keyPrefix + Self.displayModeKey)
+        userDefaults.set(showSubscriptions, forKey: keyPrefix + Self.showSubscriptionsKey)
         if let updatedAt {
-            userDefaults.set(updatedAt, forKey: Self.updatedAtKey)
+            userDefaults.set(updatedAt, forKey: keyPrefix + Self.updatedAtKey)
         } else {
-            userDefaults.removeObject(forKey: Self.updatedAtKey)
+            userDefaults.removeObject(forKey: keyPrefix + Self.updatedAtKey)
         }
     }
 }
