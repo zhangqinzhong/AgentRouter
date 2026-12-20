@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.14.0-rc.7 - 2026-12-20
+
 ### Fixes
 - Keep the Dynamic Island open while a popover opened from it is showing, so the limit display settings and limit explanations can be reached with the pointer.
 
