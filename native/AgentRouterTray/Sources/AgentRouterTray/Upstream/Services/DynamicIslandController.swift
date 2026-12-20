@@ -144,6 +144,10 @@ final class DynamicIslandController: NSObject {
     /// While > 0 a tray menu spawned from the island is open; hover-out must
     /// not collapse the island under the menu.
     private var menuHoldCount = 0
+    /// Popovers opened from inside the island (limits gear, provider
+    /// explanations). Their window sits outside the island's hit region, so
+    /// moving the pointer onto one must hold the island open like a menu.
+    private var popoverHolds = DynamicIslandPopoverHolds()
     /// True when a full-screen app occupies the island's screen. Independent
     /// of `isEnabled` so turning the island off while full-screen does not
     /// re-show it on exit.
@@ -189,6 +193,24 @@ final class DynamicIslandController: NSObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in self?.state.settingsTick += 1 }
+        })
+        observers.append(NotificationCenter.default.addObserver(
+            forName: NSPopover.didShowNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let popover = note.object as? NSPopover
+            let id = popover.map(ObjectIdentifier.init)
+            let parent = popover?.contentViewController?.view.window?.parent
+            Task { @MainActor [weak self] in self?.popoverDidShow(id, parent: parent) }
+        })
+        observers.append(NotificationCenter.default.addObserver(
+            forName: NSPopover.didCloseNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let id = (note.object as? NSPopover).map(ObjectIdentifier.init)
+            Task { @MainActor [weak self] in self?.popoverDidClose(id) }
         })
         observers.append(NotificationCenter.default.addObserver(
             forName: .liveSessionOpened,
@@ -421,6 +443,16 @@ final class DynamicIslandController: NSObject {
         } else {
             collapse()
         }
+    }
+
+    private func popoverDidShow(_ id: ObjectIdentifier?, parent: NSWindow?) {
+        guard let id, let panel, parent === panel else { return }
+        if popoverHolds.begin(id) { beginMenuHold() }
+    }
+
+    private func popoverDidClose(_ id: ObjectIdentifier?) {
+        guard let id, popoverHolds.end(id) else { return }
+        endMenuHold()
     }
 
     private func isPointerOverIsland() -> Bool {
