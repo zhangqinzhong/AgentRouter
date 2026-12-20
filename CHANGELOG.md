@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Features
+- Hide the usage summary cards in the expanded Dynamic Island from the tray menu's new Island Content submenu.
+
 ## 1.14.0-rc.7 - 2026-12-20
 
 ### Fixes

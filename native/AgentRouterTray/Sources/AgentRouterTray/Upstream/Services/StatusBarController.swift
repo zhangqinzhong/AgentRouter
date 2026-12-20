@@ -1090,6 +1090,7 @@ final class StatusBarController: NSObject {
     static func showContextMenuFromIsland(event: NSEvent, view: NSView) {
         guard let instance else { return }
         let menu = instance.buildMenu()
+        IslandContentMenu.insert(into: menu, islandEnabled: UserDefaults.standard.bool(forKey: DynamicIslandController.enabledDefaultsKey))
         // popUpContextMenu blocks in a tracking run loop until dismissal —
         // hold the island open for the whole interaction.
         instance.dynamicIslandController.beginMenuHold()
@@ -1102,6 +1103,7 @@ final class StatusBarController: NSObject {
     static func showContextMenuFromIslandGear() {
         guard let instance else { return }
         let menu = instance.buildMenu()
+        IslandContentMenu.insert(into: menu, islandEnabled: UserDefaults.standard.bool(forKey: DynamicIslandController.enabledDefaultsKey))
         instance.dynamicIslandController.beginMenuHold()
         menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
         instance.dynamicIslandController.endMenuHold()
@@ -1109,6 +1111,7 @@ final class StatusBarController: NSObject {
 
     private func showMenu() {
         let menu = buildMenu()
+        IslandContentMenu.insert(into: menu, islandEnabled: UserDefaults.standard.bool(forKey: DynamicIslandController.enabledDefaultsKey))
         trackedStatusMenu = menu
         statusItem.menu = menu
         statusItem.button?.performClick(nil)

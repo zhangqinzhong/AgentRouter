@@ -28,6 +28,7 @@ struct DynamicIslandView: View {
     @State private var wingMetrics = WingSelection.default
     @State private var compactModeEnabled = false
     @ObservedObject private var liveSessions = LiveSessionStore.shared
+    @AppStorage(IslandContentSettings.showSummaryKey) private var showSummary = IslandContentSettings.showSummaryDefault
 
     var body: some View {
         // Referenced so currency/locale changes force a re-render.
@@ -517,16 +518,18 @@ struct DynamicIslandView: View {
         VStack(alignment: .leading, spacing: 10) {
             LiveSessionsSection(store: liveSessions)
 
-            SummaryCardsView(
-                todayTokens: viewModel.todayTokens,
-                todayCost: viewModel.todayCost,
-                last7dTokens: viewModel.last7dTokens,
-                last7dActiveDays: viewModel.last7dActiveDays,
-                last30dTokens: viewModel.last30dTokens,
-                last30dAvgPerDay: viewModel.last30dAvgPerDay,
-                totalTokens: viewModel.totalTokens,
-                totalCost: viewModel.totalCost
-            )
+            if showSummary {
+                SummaryCardsView(
+                    todayTokens: viewModel.todayTokens,
+                    todayCost: viewModel.todayCost,
+                    last7dTokens: viewModel.last7dTokens,
+                    last7dActiveDays: viewModel.last7dActiveDays,
+                    last30dTokens: viewModel.last30dTokens,
+                    last30dAvgPerDay: viewModel.last30dAvgPerDay,
+                    totalTokens: viewModel.totalTokens,
+                    totalCost: viewModel.totalCost
+                )
+            }
 
             // Self-sizing up to the cap (outer `.fixedSize` makes the scroll
             // view hug its content), scrollable beyond it — many configured
