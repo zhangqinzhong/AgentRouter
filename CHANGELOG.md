@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.14.0-rc.6 - 2026-12-20
+
 ### Features
 - Show live Claude Code and Codex sessions in the Dynamic Island: counts of sessions that need you, just finished or are running next to the notch, and a list on hover that brings the session's Claude or Codex window or terminal tab forward. Status comes from Claude Code's own session registry, Claude Desktop's session index and Codex rollouts; no hooks are installed.
 
@@ -22,6 +24,7 @@
 
 ### Maintenance
 - Upgrade the bundled ai-memory to 3.7.5.
+- Refresh the bundled model catalog (generated 2026-12-20).
 
 ## 1.14.0-rc.5 - 2026-12-15
 

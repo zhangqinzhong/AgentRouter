@@ -101,7 +101,7 @@ test("NVIDIA probe never requests or persists the Responses protocol", async (t)
   );
   assert.equal(probe.detectedProtocol, "openai_chat_completions");
   assert.equal(
-    probe.catalogModelMetadata?.["nvidia/nemotron-3.5-content-safety"]?.contextWindow,
+    probe.catalogModelMetadata?.["nvidia/ising-calibration-1.5-31b"]?.contextWindow,
     131072
   );
 });
