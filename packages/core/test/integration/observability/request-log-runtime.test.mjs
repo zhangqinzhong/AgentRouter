@@ -38,6 +38,38 @@ test("RequestLogRuntime writes through a worker and reads through the query work
   }
 });
 
+test("RequestLogRuntime maintenance removes expired logs without any new request", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "ar-request-log-maintenance-test-"));
+  const dbFile = path.join(dir, "request-logs.sqlite");
+  const idle = createRuntime(dir);
+  let database;
+  let runtime;
+  try {
+    idle.startMaintenance();
+    await idle.close({ timeoutMs: 5_000 });
+    assert.equal(existsSync(dbFile), false, "maintenance must not create a database");
+
+    const expiredAt = new Date(Date.now() - 3 * 86_400_000).toISOString();
+    const seed = new RequestLogStore(dbFile);
+    await seed.maintainRetention(30);
+    await seed.record({ ...createRecord("expired"), completedAt: expiredAt, startedAt: expiredAt });
+    await seed.close();
+    database = await createBetterSqliteDatabase(dbFile);
+    const count = () => database.prepare("SELECT COUNT(*) AS total FROM request_logs").get().total;
+    assert.equal(count(), 1);
+
+    runtime = createRuntime(dir);
+    runtime.startMaintenance();
+    const deadline = Date.now() + 10_000;
+    while (count() > 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(count(), 0);
+  } finally {
+    database?.close();
+    await runtime?.close({ timeoutMs: 5_000 });
+    rmSync(dir, { force: true, recursive: true });
+  }
+});
+
 test("RequestLogRuntime merges a raw trace update that arrives before its request record", async () => {
   const dir = mkdtempSync(path.join(tmpdir(), "ar-request-log-runtime-order-test-"));
   const runtime = createRuntime(dir);

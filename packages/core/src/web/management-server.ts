@@ -45,7 +45,7 @@ import { ensureProxyCertificateAuthority } from "@agentrouter/core/proxy/certifi
 import { proxyService } from "@agentrouter/core/proxy/service";
 import { listMcpServerTools } from "@agentrouter/core/mcp/tool-discovery";
 import { memoryService } from "@agentrouter/core/memory/service";
-import { closeRequestLogRuntime, getAgentAnalysis, getAgentTracePayload, getRequestLogBodyChunk, getRequestLogDetail, getRequestLogs } from "@agentrouter/core/observability/request-log-store";
+import { closeRequestLogRuntime, getAgentAnalysis, getAgentTracePayload, getRequestLogBodyChunk, getRequestLogDetail, getRequestLogs, startRequestLogMaintenance } from "@agentrouter/core/observability/request-log-store";
 import { shouldRecordRequestLogs } from "@agentrouter/core/observability/raw-trace-sync";
 import { getUsageStats, resetOverviewStatistics } from "@agentrouter/core/usage/store";
 import { gatewayService } from "@agentrouter/core/gateway/service";
@@ -203,6 +203,7 @@ export async function startWebManagementServer(options: WebManagementServerOptio
   void memoryService.autoStart().catch((error) => console.error(`[memory] ${formatError(error)}`));
   if (options.startGateway !== false) {
     await startConfiguredServices("web startup");
+    startRequestLogMaintenance();
   }
   if (options.open) {
     await openSystemExternal(url).catch((error) => {

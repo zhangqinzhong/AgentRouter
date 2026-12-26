@@ -2013,6 +2013,10 @@ export async function flushRequestLogRuntime(timeoutMs = 2_000): Promise<{ pendi
   return await requestLogRuntime.flush({ timeoutMs });
 }
 
+export function startRequestLogMaintenance(): void {
+  requestLogRuntime.startMaintenance();
+}
+
 export async function closeRequestLogRuntime(timeoutMs = 2_000): Promise<void> {
   await requestLogRuntime.close({ timeoutMs });
 }

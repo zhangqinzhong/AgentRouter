@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { realpath, rm } from "node:fs/promises";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -368,6 +369,17 @@ export class RequestLogRuntime {
       pending: this.queue.length + [...this.inFlight.values()].reduce((total, batch) => total + batch.commands.length, 0),
       timedOut: !drained
     };
+  }
+
+  /**
+   * The writer enforces retention, but otherwise starts with the first logged
+   * request. Without traffic, expired logs would stay on disk indefinitely.
+   */
+  startMaintenance(): void {
+    if (this.closed || !existsSync(this.options.dbFile)) return;
+    this.ensureWriter().catch((error) => {
+      console.warn(`[request-log] Failed to start log maintenance: ${formatRuntimeError(error)}`);
+    });
   }
 
   async close(options: { timeoutMs: number }): Promise<void> {

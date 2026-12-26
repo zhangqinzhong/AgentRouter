@@ -17,7 +17,7 @@ import { browserAutomationMcpService } from "./browser-automation-mcp";
 import { browserWebSearchMcpService } from "./electron-web-search-mcp";
 import { applyNativeThemePreference } from "./native-theme";
 import windowsManager from "./windows";
-import { closeRequestLogRuntime } from "@agentrouter/core/observability/request-log-store";
+import { closeRequestLogRuntime, startRequestLogMaintenance } from "@agentrouter/core/observability/request-log-store";
 import { stopProviderModelAutoRefreshService, syncProviderModelAutoRefreshService } from "@agentrouter/core/providers/model-auto-refresh";
 import type { AppConfig } from "@agentrouter/core/contracts/app";
 
@@ -76,6 +76,7 @@ function startPrimaryInstance(): void {
     appUpdateService.start();
     appUpdateService.setInstallPreparation(prepareForUpdateInstall);
     void startConfiguredServices("startup");
+    startRequestLogMaintenance();
 
     app.on("activate", () => {
       const mainWindow = windowsManager.getWindow("main");

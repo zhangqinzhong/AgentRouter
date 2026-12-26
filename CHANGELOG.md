@@ -10,6 +10,7 @@
 - Read Antigravity's full transcript when there is one, so long replies and tool output are no longer cut off.
 - Let Codex compact long sessions on third-party providers that reject a `tool_choice` without tools.
 - Return the space of deleted request logs to the disk; the log database kept the largest size it ever had.
+- Remove expired request logs after startup, even when no new request arrives.
 
 ## 1.14.0-rc.8 - 2026-12-20
 
