@@ -29,6 +29,7 @@ import { isCodexResponsesCompactPath, type ContextArchiveResponseMode } from "@a
 import { adaptRouteRequestBody, restoreRouteRequestBody } from "@agentrouter/core/routing/protocol-adapter";
 import { reserveApiKeyLimits } from "@agentrouter/core/gateway/auth/api-key-authorizer";
 import { recordProviderCredentialOutcome } from "@agentrouter/core/providers/credential-pool";
+import { prepareCodexToolChoiceRequest } from "@agentrouter/core/gateway/features/codex-tool-choice";
 import { codexApplyPatchBridgeResponseStream, prepareCodexApplyPatchBridgeRequest } from "@agentrouter/core/gateway/features/codex-patch-bridge";
 import { codexMultiAgentBridgeResponseStream, prepareCodexMultiAgentBridgeRequest } from "@agentrouter/core/gateway/features/codex-multi-agent-bridge";
 import { rewriteAnthropicMessageStartModelStream, shouldRewriteAnthropicMessageStartModel } from "@agentrouter/core/gateway/features/anthropic-response-model";
@@ -461,6 +462,23 @@ export class GatewayRequestPipeline {
       }
       if (!reserveApiKeyLimits(apiKey, request, response, bodyToForward)) {
         return;
+      }
+
+      const codexToolChoiceStartedAt = Date.now();
+      const codexToolChoiceBody = prepareCodexToolChoiceRequest({ body: bodyToForward, headers: request.headers, method, path });
+      if (codexToolChoiceBody) {
+        bodyToForward = codexToolChoiceBody;
+        routeTrace?.capture({
+          changes: [
+            { operation: "remove", path: "/body/tool_choice", scope: "body" },
+            { operation: "remove", path: "/body/parallel_tool_calls", scope: "body" }
+          ],
+          durationMs: Date.now() - codexToolChoiceStartedAt,
+          kind: "mutation",
+          name: "compatibility.codex-tool-choice",
+          phase: "compatibility",
+          startedAtMs: codexToolChoiceStartedAt
+        });
       }
 
       const skipCodexBridgeForNativeResponses = shouldBypassCodexBridgeForNativeResponsesTarget(

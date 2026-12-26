@@ -54,6 +54,7 @@ import {
   createGatewayModelsResponse,
   resolveGatewayPublicModelId
 } from "@agentrouter/core/gateway/features/model-discovery";
+import { omitCodexToolChoiceWithoutTools } from "@agentrouter/core/gateway/features/codex-tool-choice";
 import {
   codexApplyPatchBridgeResponseStream,
   prepareCodexApplyPatchBridgeRequest,
@@ -501,13 +502,20 @@ export async function createGatewayPlugin(input: GatewayPluginFactoryInput = {})
           openRouterDiscountContext
         );
         const headers = decisionHeaders(routeResponse.decision);
+        const routedBody = discountTransform?.body ?? routeResponse.body;
         return {
           headers: {
             ...headers,
             ...(discountTransform?.headers ?? {})
           },
           model: discountTransform?.routedModel ?? routeResponse.decision.model ?? requestInput.model,
-          requestBody: discountTransform?.body ?? routeResponse.body,
+          // Must happen before the body is parsed: beforeUpstream results are merged and cannot remove a field.
+          requestBody: omitCodexToolChoiceWithoutTools({
+            body: routedBody,
+            headers: requestInput.request?.headers ?? {},
+            method,
+            path
+          }) ?? routedBody,
           ...(discountTransform?.responseHeaders ? { responseHeaders: discountTransform.responseHeaders } : {})
         };
       }
