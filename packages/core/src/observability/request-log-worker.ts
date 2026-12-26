@@ -60,6 +60,8 @@ void maintainRetention().then(() => store.initialize()).then(() => {
       chain = chain.then(async () => {
         if (shuttingDown) return;
         await maintainRetention();
+        await store.reclaimFreeSpace().catch((error) =>
+          console.warn(`[request-log] Failed to reclaim free space: ${formatError(error)}`));
         parentPort?.postMessage({ type: "maintenance", updated: 1 });
       }).catch((error) => console.warn(`[request-log] Retention cleanup failed: ${formatError(error)}`));
     }, 60_000);

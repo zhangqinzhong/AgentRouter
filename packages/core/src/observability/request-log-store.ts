@@ -428,6 +428,11 @@ type AgentAnalysisCacheEntry = {
   snapshot: AgentAnalysisSnapshot;
 };
 
+// VACUUM rewrites every live page, so it runs only when that returns a
+// worthwhile amount and most of the file is free.
+const RECLAIM_MIN_FREE_BYTES = 64 * 1024 * 1024;
+const RECLAIM_INTERVAL_MS = 60 * 60 * 1_000;
+
 export class RequestLogStore {
   private database?: SqlDatabase;
   private initPromise?: Promise<SqlDatabase>;
@@ -436,6 +441,7 @@ export class RequestLogStore {
   private lastRetentionCleanupKey?: string;
   private retentionDays = 1;
   private lastOrphanSweepAt = 0;
+  private lastReclaimAt = 0;
   private revision = 0;
   private readonly bodyCleanupCandidates = new Set<string>();
   private analysisCache?: AgentAnalysisCacheEntry;
@@ -456,6 +462,24 @@ export class RequestLogStore {
     }
     const database = await this.getDatabase();
     this.pruneOldRequestLogs(database);
+  }
+
+  /**
+   * Returns the space of deleted logs to the disk. SQLite only marks deleted
+   * pages as free, so without this the file keeps the largest size it ever had.
+   */
+  async reclaimFreeSpace(minFreeBytes = RECLAIM_MIN_FREE_BYTES): Promise<boolean> {
+    if (!this.automaticRetention || Date.now() - this.lastReclaimAt < RECLAIM_INTERVAL_MS) return false;
+    const database = await this.getDatabase();
+    if (database.inTransaction) return false;
+    this.lastReclaimAt = Date.now();
+    const pragma = (name: string) => Number(database.pragma(name, { simple: true }));
+    const freePages = pragma("freelist_count");
+    if (freePages * pragma("page_size") < minFreeBytes || freePages * 2 < pragma("page_count")) return false;
+    database.exec("VACUUM");
+    // In WAL mode the file shrinks when the rewritten pages are checkpointed.
+    database.pragma("wal_checkpoint(TRUNCATE)");
+    return true;
   }
 
   async initialize(): Promise<void> {

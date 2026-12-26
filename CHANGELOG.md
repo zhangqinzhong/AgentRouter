@@ -9,6 +9,7 @@
 - Show the assistant's replies in sessions from recent OpenCode versions.
 - Read Antigravity's full transcript when there is one, so long replies and tool output are no longer cut off.
 - Let Codex compact long sessions on third-party providers that reject a `tool_choice` without tools.
+- Return the space of deleted request logs to the disk; the log database kept the largest size it ever had.
 
 ## 1.14.0-rc.8 - 2026-12-20
 
