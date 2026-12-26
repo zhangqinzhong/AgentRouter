@@ -7,15 +7,18 @@ const { queryOffline } = require('./lib/offline-api');
 const { getUsageLimits, resetUsageLimitsCache } = require('./lib/usage-limits');
 const subscriptions = require('./lib/subscription-manager');
 const {collectionInstances,attributeFiles}=require('./usage-instances.cjs');
-const {ensurePricingLoaded}=require('./lib/pricing');
+const {ensurePricingLoaded,refreshPricing}=require('./lib/pricing');
+
+const PRICING_MAX_AGE_MS=24*60*60*1000;
+const PRICING_RETRY_MS=60*60*1000;
 
 // Parsing runs in a worker. Source files are read-only; only aggregate queues and
 // incremental cursors are stored here. No CLI initialization, hooks or upload.
-function createCollector({ home = os.homedir(), dataDir = path.join(home, '.agentrouter', 'collector'), fetchImpl = fetch } = {}) {
+function createCollector({ home = os.homedir(), dataDir = path.join(home, '.agentrouter', 'collector'), fetchImpl = fetch, now = Date.now } = {}) {
   const queuePath = path.join(dataDir, 'queue.jsonl');
   const projectQueuePath = path.join(dataDir, 'project.queue.jsonl');
   const cursorsPath = path.join(dataDir, 'cursors.json');
-  let inFlight, lastSync = 0, pricingReady, lastRemoteSync = 0;
+  let inFlight, lastSync = 0, pricingReady, nextPricingRefresh = Infinity, lastRemoteSync = 0;
   let backgroundRefresh, lastBackgroundAttempt = 0, backgroundFailed = false;
   function pricing() {
     if (!pricingReady) pricingReady=(async()=>{
@@ -26,7 +29,16 @@ function createCollector({ home = os.homedir(), dataDir = path.join(home, '.agen
         const response=await fetchImpl(url,{signal:AbortSignal.timeout(timeoutMs)});
         if(!response.ok)throw new Error('Pricing unavailable');return response.json();
       }});
+      // The loader only checks the cache age once per process, and the app can
+      // stay open for weeks. A failed first fetch leaves an old file: retry soon.
+      const stat=await fs.stat(cachePath).catch(()=>null);
+      nextPricingRefresh=Math.max((stat?.mtimeMs||0)+PRICING_MAX_AGE_MS,now()+PRICING_RETRY_MS);
     })();
+    // Runs behind the answer: queries keep using the loaded prices meanwhile.
+    if(now()>=nextPricingRefresh) {
+      nextPricingRefresh=now()+PRICING_RETRY_MS;
+      void refreshPricing({now:now()}).then(updated=>{if(updated)nextPricingRefresh=now()+PRICING_MAX_AGE_MS;});
+    }
     return pricingReady;
   }
   async function sync(force = false) {

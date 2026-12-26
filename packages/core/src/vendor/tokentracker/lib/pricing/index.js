@@ -324,7 +324,7 @@ function computeRowCost(row) {
     model.includes("gpt-6-sol") || model.includes("gpt-6.1-sol") ||
     (!deliveryTierRow && (
       model.includes("gpt-6.1-terra") || /gpt-6[.-]2-(?:astra|sol)/.test(model) ||
-      /gpt-6[.-]3-(?:astra-healthcare|astra)(?:-?(?:low|medium|high|xhigh|max)(?:-fast)?|-fast)?$/.test(model) ||
+      /gpt-6[.-]3-(?:astra-law|astra-healthcare|astra)(?:-?(?:low|medium|high|xhigh|max)(?:-fast)?|-fast)?$/.test(model) ||
       // GPT-6.1 Terra Healthcare long-context tier, including the dashed
       // gpt-6-1-terra-healthcare form. Same confirmed alias set as the matcher.
       /(?:^|[^a-z0-9])gpt-6[.-]1-terra-healthcare(?:(?:-?(?:low|medium|high|xhigh|max)(?:-fast)?)|-fast)?$/.test(model) ||

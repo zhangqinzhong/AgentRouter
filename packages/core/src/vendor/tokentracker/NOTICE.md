@@ -249,3 +249,11 @@ Antigravity stays unpriced (AgentRouter keeps only OpenCode's `-free` rule).
 Not included: base `gpt-6.1-terra`/`gpt-6-luna` and the other upstream #890/#943
 curated keys (pending decision), Cloudflare/D1 rate syncs, the FreePi source,
 Cursor billing-item currency checks and session repricing by pricing revision.
+
+Pricing refreshed from upstream v1.5.63-v1.5.70 (2026-12-26): Claude Opus 5.6,
+Sonnet 5.6, Opus 5.5 Fast, Fable 5.1 and GPT-6.3 Astra Law (#1326), Kimi K3.2
+Flash and the OpenAI Cyber models (#1330), GLM-5.4 and GLM-5.3-FlashX (#1319),
+Step 5 (#1323), MiMo V2.6 (#1324) and Gemini Helium (#1318, #1320). Not included:
+the positive lookup cache (#1325) and the iFlytek Spark rates (AStudio is not a
+source here). `collector.cjs` now refreshes the price list daily; the loader
+checks the cache age only once per process.
