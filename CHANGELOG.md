@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Fixes
+- Price Claude Opus 5.6 and Sonnet 5.6 at their own rates; Opus 5.6 was billed as Opus 5 and Sonnet 5.6 as free. Also add Claude Opus 5.5/5.6 Fast, Fable 5.1, GLM-5.4, GLM-5.3-FlashX, Kimi K3.2 Flash, Step 5, MiMo V2.6, Gemini Helium, GPT-6.3 Astra Law and the OpenAI Cyber models.
+- Refresh the online price list every day while AgentRouter stays open, instead of only at startup.
+- Count each Claude Code reply once in the session browser's token totals; a reply saved as several lines was counted once per line.
+- Show the assistant's replies in sessions from recent OpenCode versions.
+- Read Antigravity's full transcript when there is one, so long replies and tool output are no longer cut off.
+- Let Codex compact long sessions on third-party providers that reject a `tool_choice` without tools.
+
 ## 1.14.0-rc.8 - 2026-12-20
 
 ### Features

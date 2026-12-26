@@ -133,3 +133,26 @@ MiMo hook token off argv; new Wake sources (Qoder IDE, Qwen Work, Doubao Work,
 Alma, Droid), session links and origin badges; new TokenTracker quota
 providers. The gateway's own Grok OAuth reader (`agents/local-providers/grok.ts`)
 does not yet recognise `cursor::session` logins.
+
+## 2026-12-26 follow-up
+
+- TokenTracker v1.5.63-v1.5.70: new model rates; see the collector NOTICE. The
+  price list was loaded once per process, so an app left open kept old prices;
+  it now refreshes daily. Antigravity fork billing (`4106eed`) is not ported:
+  none of 2,404 generations in 42 local conversations is shared.
+- Wake v0.11.0-v0.11.7: Claude Code token totals, OpenCode `session_part` and
+  Antigravity full transcripts. Checked on copies of local sessions. Kiro 3,
+  Finch, year in review and the cleanup notice are not taken.
+- cc-switch v4.0.59-v4.0.62: Codex 0.169 compacts locally for third-party
+  providers with `tools: []` and `tool_choice: "auto"`, which strict upstreams
+  reject; both fields are now omitted. Tools wrapped in a `functions` namespace
+  are not handled by the apply_patch bridge, but Codex 0.169 does not send them
+  with AgentRouter's model catalog (captured against a local mock), so nothing
+  changed there.
+- ai-memory v3.7.6-v3.8.2: migrations V119-V129; deferred, the local runtime is
+  off.
+- CliRelay v0.7.1-v0.7.4: server features.
+- CCR: no release. Its unreleased `4.0.0` branch replaces
+  `@the-next-ai/ai-gateway` with a Rust gateway built on RestAI. AgentRouter
+  stays on 1.0.21 until 4.0 ships.
+- Electron, better-sqlite3 and the gateway package: no newer release.
