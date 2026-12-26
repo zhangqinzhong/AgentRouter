@@ -72,16 +72,16 @@ struct OcDb {
 }
 
 /// 两代 session 表的公共列(别名 s;content_len 子查询两代不同,单独拼)
-const ROW_COLS: &str = "s.id, s.directory, s.title, s.time_created, s.time_updated,
+const ROW_COLS: &str = "s.id, s.directory, s.title, s.time_created, {updated},
         s.model, s.tokens_input + s.tokens_output + s.tokens_reasoning,
         s.time_archived, s.version";
 
-fn select_from(conn:&rusqlite::Connection,table: &str, content_len: &str, v2_messages: &str) -> rusqlite::Result<String> {
+fn select_from(conn:&rusqlite::Connection,table: &str, updated: &str, content_len: &str, v2_messages: &str) -> rusqlite::Result<String> {
     // Older OpenCode derivatives keep model and token totals in message JSON.
     // Inspect schema read-only instead of requiring the newer session columns.
     let mut stmt=conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let columns:Vec<String>=stmt.query_map([],|r|r.get(1))?.collect::<rusqlite::Result<_>>()?;
-    let mut cols=ROW_COLS.to_string();
+    let mut cols=ROW_COLS.replace("{updated}",updated);
     if !columns.iter().any(|s|s=="model"){cols=cols.replace("s.model","NULL AS model")}
     if !["tokens_input","tokens_output","tokens_reasoning"].iter().all(|c|columns.iter().any(|s|s==c)){cols=cols.replace("s.tokens_input + s.tokens_output + s.tokens_reasoning","0 AS tokens")}
     Ok(format!(
@@ -117,14 +117,27 @@ fn rows_sql(conn: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
     let has_session_v2 = has_table(conn, "session_v2")?;
     let has_parts = has_table(conn, "part")?;
     let has_messages_v2 = has_table(conn, "session_message")?;
+    let has_session_parts = has_table(conn, "session_part")?;
     if !has_session && !has_session_v2 {
         return Ok(None);
     }
 
     let part_len = "(SELECT COALESCE(SUM(LENGTH(p.data)), 0) FROM part p \
                     WHERE p.session_id = s.id)";
-    let message_len = "(SELECT COALESCE(SUM(LENGTH(m.data)), 0) FROM session_message m \
-                       WHERE m.session_id = s.id)";
+    let mut message_len = "(SELECT COALESCE(SUM(LENGTH(m.data)), 0) FROM session_message m \
+                           WHERE m.session_id = s.id)"
+        .to_string();
+    // 助手回复的内容在 session_part 里(见 `session_parts`):正文长度与更新时间都要把它算上,
+    // 否则回复写多了、原地改了,增量扫描认不出会话变了。octet_length 只读记录头,不把工具输出读出来
+    let mut updated = "s.time_updated".to_string();
+    if has_session_parts {
+        message_len = format!(
+            "({message_len} + (SELECT COALESCE(SUM(octet_length(sp.data)), 0) \
+             FROM session_part sp WHERE sp.session_id = s.id))"
+        );
+        let latest = "(SELECT MAX(sp.time_updated) FROM session_part sp WHERE sp.session_id = s.id)";
+        updated = format!("CASE WHEN {latest} > s.time_updated THEN {latest} ELSE s.time_updated END");
+    }
     let v2_transcript = "(EXISTS(SELECT 1 FROM session_message m WHERE m.session_id = s.id \
                          AND m.type IN ('user', 'assistant')) \
                          OR NOT EXISTS(SELECT 1 FROM message mm WHERE mm.session_id = s.id))";
@@ -132,8 +145,8 @@ fn rows_sql(conn: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
 
     // 早期 preview schema:session_v2 是全集,session 仅作 v1 回捞。
     if has_session_v2 {
-        let len = if has_messages_v2 { message_len } else { "0" };
-        selects.push(select_from(conn,"session_v2", len, "1")?);
+        let len = if has_messages_v2 { &message_len } else { "0" };
+        selects.push(select_from(conn,"session_v2", &updated, len, "1")?);
     }
 
     if has_session {
@@ -143,10 +156,10 @@ fn rows_sql(conn: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
                 v2_transcript.to_string(),
             ),
             (true, false) => (part_len.to_string(), "0".to_string()),
-            (false, true) => (message_len.to_string(), "1".to_string()),
+            (false, true) => (message_len, "1".to_string()),
             (false, false) => ("0".to_string(), "0".to_string()),
         };
-        let mut sql = select_from(conn,"session", &len, &v2)?;
+        let mut sql = select_from(conn,"session", &updated, &len, &v2)?;
         if has_session_v2 {
             sql.push_str(" WHERE s.id NOT IN (SELECT id FROM session_v2)");
         }
@@ -508,21 +521,55 @@ pub(crate) fn parse_v1_messages(
 
 /// v2 正文:session_message 单表按 seq 有序,type 列分 user/synthetic/assistant,
 /// data JSON——user 的 text 在顶层,assistant 的 content 是块数组
+/// 助手消息的内容块,按消息 id 分组、块内按 ordinal 排。OpenCode 自 2026-10-29 的迁移起把助手回复
+/// 从 `session_message.data.content` 挪到 session_part,一块一行,消息行只留 `content: []`。
+/// 老库与 Kilo 没有这张表,给空的。解不开的行留成 Null,轮到它时计未知
+fn session_parts(ro: &SqliteRo, sid: &str) -> Result<HashMap<String, Vec<Value>>> {
+    let mut parts: HashMap<String, Vec<Value>> = HashMap::new();
+    if !has_table(&ro.conn, "session_part")? {
+        return Ok(parts);
+    }
+    let mut stmt = ro.conn.prepare(
+        "SELECT message_id, type, data FROM session_part WHERE session_id = ?1 \
+         ORDER BY message_id, ordinal",
+    )?;
+    let rows = stmt.query_map([sid], |p| {
+        let mut block = json_at(p, 2)?.unwrap_or_default();
+        if let Some(fields) = block.as_object_mut() {
+            // 以 type 列为准
+            fields.insert("type".to_string(), p.get::<_, String>(1)?.into());
+        }
+        Ok((p.get::<_, String>(0)?, block))
+    })?;
+    for row in rows {
+        // 读到一半出错就让这次解析失败,不把缺了回复的会话带着完整变更戳入库
+        let (message_id, block) = row?;
+        parts.entry(message_id).or_default().push(block);
+    }
+    Ok(parts)
+}
+
 fn parse_v2_messages(
     ro: &SqliteRo,
     sid: &str,
     decode_images: bool,
 ) -> Result<(Vec<TranscriptMessage>, u32)> {
     let mut messages: Vec<TranscriptMessage> = Vec::new();
+    let mut parts = session_parts(ro, sid)?;
     let mut unknown = 0u32;
     let mut stmt = ro
         .conn
-        .prepare("SELECT type, data FROM session_message WHERE session_id = ?1 ORDER BY seq")?;
+        .prepare("SELECT id, type, data FROM session_message WHERE session_id = ?1 ORDER BY seq")?;
     let rows = stmt.query_map([sid], |m| {
-        Ok((m.get::<_, String>(0)?, m.get::<_, String>(1)?))
+        Ok((
+            m.get::<_, String>(0)?,
+            m.get::<_, String>(1)?,
+            json_at(m, 2)?,
+        ))
     })?;
-    for (mtype, data) in rows.flatten() {
-        let Ok(md) = serde_json::from_str::<Value>(&data) else {
+    for row in rows {
+        let (id, mtype, md) = row?;
+        let Some(md) = md else {
             unknown += 1;
             continue;
         };
@@ -563,7 +610,8 @@ fn parse_v2_messages(
                     messages.push(m);
                 }
             }
-            "system" => {
+            // system = 给模型的上下文更新;skill = 加载进上下文的 skill 正文。都不是谁说的话
+            "system" | "skill" => {
                 let text = md.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
                 if !text.is_empty() {
                     let mut m = text_msg(Role::System, text, ts);
@@ -600,16 +648,23 @@ fn parse_v2_messages(
                     .and_then(|v| v.as_str())
                     .map(String::from);
                 let mut acc = BlockAcc::default();
-                for b in md
-                    .get("content")
-                    .and_then(|c| c.as_array())
-                    .into_iter()
-                    .flatten()
-                {
+                // 两处都有时先 session_part 后内联,与上游拼回去的顺序一致
+                let split = parts.remove(&id).unwrap_or_default();
+                let inline = md.get("content").and_then(|c| c.as_array());
+                let mut blocks = 0;
+                for b in split.iter().chain(inline.into_iter().flatten()) {
+                    blocks += 1;
                     // v2 的助手块从不带 synthetic,分派与 v1 同一份
                     if !acc.push_part(b, decode_images) {
                         unknown += 1;
                     }
+                }
+                // 正常答完却一块内容都没有:内容多半又换了地方存,记成未知好发现
+                if blocks == 0
+                    && md.get("error").is_none()
+                    && md.pointer("/time/completed").is_some()
+                {
+                    unknown += 1;
                 }
                 if let Some(m) = acc.into_message(Role::Assistant, ts, model) {
                     messages.push(m);
@@ -628,10 +683,12 @@ fn parse_v2_messages(
                 }
             }
             // 纯状态切换不形成对话消息,但它们是已知 schema,不计未知行。
-            "agent-switched" | "model-switched" => {}
+            "agent-switched" | "model-switched" | "location-switched" | "idle" => {}
             _ => unknown += 1,
         }
     }
+    // 没有哪条助手消息来领的块:读不到,记下来
+    unknown += parts.values().map(|blocks| blocks.len() as u32).sum::<u32>();
     assign_seq(&mut messages);
     Ok((messages, unknown))
 }

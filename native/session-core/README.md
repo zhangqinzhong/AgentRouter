@@ -89,3 +89,9 @@ derived-index reparse.
 
 The opt-in `upstream_real_data` test accepts only an explicitly supplied disposable
 snapshot path containing `upstream-audit`; it is ignored in ordinary test runs.
+
+Reviewed Wake 0.11.7 (`eebd3cd`), and adapted: Claude Code usage counted once per
+message id (`28f9e15`), OpenCode replies from `session_part` (`279213e`) and
+Antigravity `transcript_full.jsonl` ahead of the truncated copy (`72d0046`).
+AgentRouter keeps its token definition (cache reads excluded for Claude Code and
+OpenCode). Existing sessions are parsed again once (`FTS_FORMAT` ar-19).

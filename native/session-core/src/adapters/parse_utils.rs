@@ -639,6 +639,30 @@ pub fn usage_tokens(usage: &Value) -> i64 {
         .sum()
 }
 
+/// 一份转录的 token 合计,一次模型调用只算一次:Claude Code 把一条回复按内容块拆成好几行,每行都带着
+/// 同一次调用的 usage,逐行相加会重复计(Wake 28f9e15)。先写下的行 output 还没数完,所以同一个消息 id
+/// 取最大的那份;没有 id 的各算各的
+#[derive(Default)]
+pub struct UsageLedger {
+    by_message: std::collections::HashMap<String, i64>,
+    unnamed: i64,
+}
+
+impl UsageLedger {
+    pub fn record(&mut self, message_id: Option<&str>, tokens: i64) {
+        let Some(id) = message_id.filter(|id| !id.trim().is_empty()) else {
+            self.unnamed += tokens;
+            return;
+        };
+        let largest = self.by_message.entry(id.to_string()).or_default();
+        *largest = tokens.max(*largest);
+    }
+
+    pub fn total(&self) -> i64 {
+        self.unnamed + self.by_message.values().sum::<i64>()
+    }
+}
+
 /// 递归枚举 `dir` 下的 `*.jsonl` 普通文件。file_type 来自 readdir、不额外
 /// stat;根不存在或不是目录给空迭代(各家 list_session_files 对缺根自行降级,
 /// 不变量 8①)。想在文件边界再加判据的家(codex)拿它喂自己的 `file_ref` 漏斗
@@ -1599,6 +1623,20 @@ pub fn make_preview(input: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_is_counted_once_per_message() {
+        let mut ledger = UsageLedger::default();
+        for tokens in [11, 11, 40, 15] {
+            ledger.record(Some("a"), tokens); // 取最大的那份
+        }
+        ledger.record(Some("b"), 12);
+        ledger.record(Some("a"), 40); // 隔着别的回复再出现,照样不重复计
+        ledger.record(None, 13);
+        ledger.record(None, 13);
+        ledger.record(Some(" "), 14);
+        assert_eq!(ledger.total(), 40 + 12 + 13 * 2 + 14);
+    }
 
     /// Claude Code 后台任务结束的通知是注入内容,不是提问;正文里提到这个词的照算人话
     #[test]

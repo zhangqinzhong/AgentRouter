@@ -238,7 +238,10 @@ CREATE TABLE IF NOT EXISTS claimed_sessions (
 /// "ar-18" = Claude Code / Qoder 人说的话开头垫着的 `<system-reminder>`(Claude 桌面端的 "Linked
 ///       sessions now…")切下来单独一条 Meta,提问不再跟着成 Meta;`[Request interrupted by user…]`
 ///       归注入内容(Wake 0.10.4 的 684235c / 15de74d),老行靠这轮重解析写对。
-pub const FTS_FORMAT: &str = "ar-18";
+/// "ar-19" = Claude Code 一条回复拆成几行、每行带着同一份 usage,token 改为每条消息只算一次;
+///       OpenCode 新版的助手内容从 session_part 读;Antigravity 优先读完整转录
+///       (Wake 28f9e15 / 279213e / 72d0046),老行靠这轮重解析写对。
+pub const FTS_FORMAT: &str = "ar-19";
 
 /// 正文里中日韩字符的两字组索引(issue #79):trigram 对两个字的词 MATCH 不出东西,而中文最常搜的
 /// 恰恰是两字词。只收有两个以上相连中日韩字符的行,文本是 `cjk_bigrams` 切好、空格隔开的两字组,

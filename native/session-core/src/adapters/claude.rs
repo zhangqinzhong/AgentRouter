@@ -562,7 +562,7 @@ fn parse_claude_jsonl(
     let mut cwd = String::new();
     let mut git_branch: Option<String> = None;
     let mut model: Option<String> = None;
-    let mut tokens_used: i64 = 0;
+    let mut usage_ledger = UsageLedger::default();
     let mut created_at: i64 = 0;
     let mut updated_at: i64 = 0;
     let mut unknown_lines: u32 = 0;
@@ -781,18 +781,11 @@ fn parse_claude_jsonl(
         }
         // 复制来的助手消息带着原件那次调用的 usage,算进分支就重复计了
         if let Some(usage) = message.get("usage").filter(|_| !in_prefix) {
-            tokens_used += usage
-                .get("input_tokens")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0)
-                + usage
-                    .get("output_tokens")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0)
-                + usage
-                    .get("cache_creation_input_tokens")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
+            let tokens = ["input_tokens", "output_tokens", "cache_creation_input_tokens"]
+                .iter()
+                .filter_map(|key| usage.get(key)?.as_i64())
+                .sum();
+            usage_ledger.record(message.get("id").and_then(Value::as_str), tokens);
         }
         match message.get("content") {
             Some(Value::Array(blocks)) => {
@@ -864,7 +857,7 @@ fn parse_claude_jsonl(
         cwd,
         git_branch,
         model,
-        tokens_used,
+        tokens_used: usage_ledger.total(),
         created_at,
         updated_at,
         unknown_lines,
